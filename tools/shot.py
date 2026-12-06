@@ -8,7 +8,7 @@ W = int(sys.argv[1]) if len(sys.argv) > 1 else 80
 H = int(sys.argv[2]) if len(sys.argv) > 2 else 46
 pid, fd = pty.fork()
 if pid == 0:
-    os.execv('./cpumonitor', ['./cpumonitor'])
+    os.execv('./cpumon', ['./cpumon'])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', H, W, 0, 0))
 time.sleep(2.5)  # let the graphs fill with some history
 out = b''

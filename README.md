@@ -38,14 +38,15 @@ A fast, flicker-free system monitor for the Linux and macOS terminal, written in
 ## Build & run
 
 ```sh
-go build -o cpumonitor .
-./cpumonitor
+go build -o cpumon .
+./cpumon
 ```
 
-Or install it straight from the repository (the binary is named `cpumonitor`):
+Or install it straight from the repository — the binary lands in `$(go env GOPATH)/bin/cpumon`:
 
 ```sh
 go install github.com/prgra/cpumon@latest
+cpumon
 ```
 
 ## Data sources
