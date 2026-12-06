@@ -3,7 +3,9 @@
 import os, pty, fcntl, termios, struct, select, time, signal, re, sys
 from PIL import Image, ImageDraw, ImageFont
 
-W, H = 80, 46
+# terminal size in cells, overridable: python3 tools/shot.py [cols] [rows]
+W = int(sys.argv[1]) if len(sys.argv) > 1 else 80
+H = int(sys.argv[2]) if len(sys.argv) > 2 else 46
 pid, fd = pty.fork()
 if pid == 0:
     os.execv('./cpumonitor', ['./cpumonitor'])

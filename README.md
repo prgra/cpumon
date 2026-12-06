@@ -7,19 +7,26 @@ A fast, flicker-free system monitor for the Linux and macOS terminal, written in
 ## Features
 
 - **Framed charts** with box-drawing borders and titles embedded in the top border:
-  - CPU load, GPU load (AMD), memory, VRAM
-  - GPU and CPU temperatures (°C)
-  - Network RX/TX with a dual scale: MB/s on the left, Mbit/s on the right
+  - CPU load, GPU load, memory, VRAM
+  - GPU and CPU temperatures (°C) at half height
+  - Disk read/write per physical disk (model name and capacity in the title)
+  - Network RX/TX per physical interface with a dual scale: MB/s on the left, Mbit/s on the right
+- **Stacked breakdowns** with a colored legend (`●`) under the chart:
+  - CPU — `user`, `sys`, `io`, `irq` (the busy share; idle is the gap to 100%)
+  - GPU — `gfx`, `vid`, `mem` engines (AMD/Intel via DRM scheduler, NVIDIA via `nvidia-smi`)
+  - Memory — the top-10 processes by Pss plus `other`
+- **Multi-vendor GPU**: AMD (amdgpu sysfs) → Intel/any DRM engine → NVIDIA (`nvidia-smi`, cached)
 - **Heat colors**: each bar is shaded from dark green (idle) through olive to dark red (busy), truecolor ANSI
 - **Partial-fill bars** (`▁▂▃▄▅▆▇█`) with 1.25% vertical resolution
 - **Sparklines** for extra sensors (NVMe, system temperature)
-- **Sticky scales**: the network scale grows with traffic and only shrinks after the graph scrolls empty — no jittery rescaling
+- **Sticky scales**: the net and disk scales grow with traffic and only shrink after the graph scrolls empty — no jittery rescaling
+- **Sampling decoupled from rendering**: a dedicated goroutine reads all sensors at 10 Hz, each frame shows the average over the interval — smooth curves even at a 5 s refresh
 - **Adaptive layout**:
   - horizontal — dynamic resize on terminal width change (`SIGWINCH`)
   - vertical — charts shrink down to 3 rows when the terminal is short
   - unavailable sensors (GPU on macOS, temperatures without SMC access) hide their charts automatically
 - **Flicker-free rendering**: the whole frame is built in a buffer and emitted with a single write into the alternate screen buffer
-- Configurable refresh rate: `+` / `-` (100 ms … 5 s, default 500 ms)
+- Configurable refresh rate (100 ms … 5 s, default 500 ms)
 - Exit with **Ctrl+C**
 
 ## Requirements
@@ -39,39 +46,44 @@ go build -o cpumonitor .
 
 | Metric | Linux | macOS |
 |---|---|---|
-| CPU load | `/proc/stat` | `sysctl kern.cp_times` |
+| CPU load | `/proc/stat` (per-state: user, sys, io, irq) | `sysctl kern.cp_times` |
 | Memory | `/proc/meminfo` | `hw.memsize` + `vm_stat` |
-| GPU load / VRAM | `/sys/class/drm/card*/…` (AMD) | — (hidden) |
+| Per-process memory | `/proc/*/smaps_rollup` (Pss, fallback `statm`) | — |
+| GPU load / VRAM | amdgpu sysfs, DRM engines, `nvidia-smi` | — (hidden) |
 | Temperatures | `/sys/class/hwmon/…` | — (hidden, needs SMC) |
+| Disk I/O | `/proc/diskstats` (whole disks only) | `iostat` |
 | Network | `/sys/class/net/*/statistics` (physical NICs only) | `netstat -ib` |
 
 ## Controls
 
 | Key | Action |
 |---|---|
-| `+` / `-` | increase / decrease refresh interval |
+| `+` / `=` | increase refresh interval (slower) |
+| `-` | decrease refresh interval (faster) |
 | `Ctrl+C` | quit |
 
 ## Layout
 
 ```
-                                            - 500ms +
-┌─ CPU 12% ────────────────┐┌─ GPU 4% ──────────────────┐
-│100%                      ││100%                       │
-│ 90%           ▁▂▃▅▇█▇▅▃▂ ││ 90%        ▁▁▂▃▂▁▁▁▁▁▁▁▁▁ │
-│ …                        ││ …                         │
-└──────────────────────────┘└───────────────────────────┘
-┌─ GPU Temp 52°C ──────────┐┌─ CPU Temp 59°C ───────────┐
-│100°                      ││100°                       │
-│ …                        ││ …                         │
-└──────────────────────────┘└───────────────────────────┘
-┌─ Memory 43% ─────────────┐┌─ GPU Memory 61% ──────────┐
-│100%           ▁▂▃▄▅▆▇██▆ ││100%        █▇▆▅▄▃▂▁▁▁▁▁▁▁ │
-└──────────────────────────┘└───────────────────────────┘
-┌─ Net RX 2.4M ────────────┐┌─ Net TX 0.3M ─────────────┐
-│ 10.0M                80Mb││ 10.0M                80Mb │
-│ …                        ││ …                         │
-└──────────────────────────┘└───────────────────────────┘
+                              = 500ms -
+┌─ CPU 12% ──────────────────┐┌─ GPU 4% ───────────────────┐
+│100%                        ││100%                        │
+│ 90%           ▁▂▃▅▇█▇▅▃▂   ││ 90%        ▁▁▂▃▂▁▁▁▁▁▁▁▁▁  │
+│ …                          ││ …                          │
+└─ ● user ● sys ● io ● irq ──┘└─ ● gfx ● vid ● mem ────────┘
+┌─ Memory 43% ───────────────┐┌─ GPU Memory 61% ───────────┐
+│ …                          ││ …                          │
+└─ ● firefox ● chrome ● other┘└────────────────────────────┘
+┌─ CPU Temp 59°C ────────────┐┌─ GPU Temp 52°C ────────────┐
+│ … (half height)            ││ …                          │
+└────────────────────────────┘└────────────────────────────┘
+┌─ Samsung SSD 970 · 1 TB RD 12.3M ┐┌─ … WR 0.4M ──────────┐
+│ 10.0M                        80Mb││ …                     │
+└───────────────────────────────────┘└──────────────────────┘
+┌─ enp5s0 RX 2.4M ───────────┐┌─ enp5s0 TX 0.3M ───────────┐
+│ 10.0M                    80Mb││ 10.0M                 80Mb│
+│ …                          ││ …                          │
+└────────────────────────────┘└────────────────────────────┘
 NVMe        41°C    ▃▃▃▂▂▁▁System      35°C    ▁▁▁▁▁▂▃▃
 ```
 
@@ -79,14 +91,17 @@ NVMe        41°C    ▃▃▃▂▂▁▁System      35°C    ▁▁▁▁▁�
 
 ```
 main.go            main loop, layout, buffered rendering
+collector.go       10 Hz sensor sampling goroutine, per-frame averaging
 input_linux.go     raw terminal mode (Linux termios ioctls)
 input_darwin.go    raw terminal mode (macOS TIOCGETA/TIOCSETA)
-cpu/               CPU load readers (per-OS)
-mem/               memory readers (per-OS)
-gpu/               AMD GPU load / VRAM (Linux sysfs)
+cpu/               CPU load readers (per-OS) + state breakdown
+mem/               memory readers, top-10 processes (per-OS)
+gpu/               GPU load / VRAM: AMD, DRM engines, NVIDIA
 temp/              hwmon temperature sensors (Linux)
+disk/              disk I/O readers (per-OS)
 net/               network rate readers (per-OS)
-render/            charts, frames, colors, sparklines
+render/            charts, frames, legends, colors, sparklines
+tools/shot.py      pty screenshot generator for docs
 ```
 
 ## License
