@@ -312,13 +312,21 @@ func main() {
 		rdSamples[i] = make([]float64, barW)
 		wrSamples[i] = make([]float64, barW)
 	}
-	netMinScale := 1.25      // minimum net scale in MB/s = 10 Mbit/s
-	netScale := netMinScale  // sticky MB/s top of the net chart scale
-	netZeroFrames := 0       // consecutive idle frames
-	const netZeroReset = 10  // idle frames before the scale resets (~5 s)
+	const netMinScale = 1.25 // minimum scale in MB/s = 10 Mbit/s
 	const netIdleRate = 0.05 // below this (MB/s) traffic counts as idle (50 KB/s)
-	diskScale := netMinScale // sticky MB/s top of the disk chart scale
-	diskZeroFrames := 0      // consecutive idle disk frames
+	// sticky MB/s scale top and idle-frame counters, one pair per chart
+	// pair: each disk's RD/WR and each NIC's RX/TX scale independently, so
+	// a burst on one disk no longer shrinks the charts of the others
+	netScales := make([]float64, len(nicNames))
+	for i := range netScales {
+		netScales[i] = netMinScale
+	}
+	netZeroFrames := make([]int, len(nicNames))
+	diskScales := make([]float64, len(diskNames))
+	for i := range diskScales {
+		diskScales[i] = netMinScale
+	}
+	diskZeroFrames := make([]int, len(diskNames))
 
 	// sensors are collected in a separate goroutine at 10 Hz; the render
 	// loop averages the samples received since its previous frame
@@ -496,12 +504,14 @@ func main() {
 				}
 			}
 		}
-		// net scale: grows when traffic needs it and stays put until the
-		// whole graph is empty — every drawn column must scroll out or
-		// decay below netIdleRate (current rate alone is not enough:
-		// the peak may still be visible mid-graph)
-		graphPeak := 0.0
+		// net/disk scales: one pair per chart pair. Each scale grows when
+		// its own traffic needs it and stays put until that graph is empty —
+		// every drawn column must scroll out or decay below netIdleRate
+		// (the current rate alone is not enough: the peak may still be
+		// visible mid-graph). Independent scales keep a burst on one disk
+		// or NIC from rescaling the others.
 		for i := range rxSamples {
+			graphPeak, peak := 0.0, 0.0
 			for _, v := range rxSamples[i] {
 				if v > graphPeak {
 					graphPeak = v
@@ -512,45 +522,34 @@ func main() {
 					graphPeak = v
 				}
 			}
-		}
-		netPeak := 0.0
-		for _, v := range cur.RX {
-			if v > netPeak {
-				netPeak = v
+			if i < len(cur.RX) && cur.RX[i] > peak {
+				peak = cur.RX[i]
 			}
-		}
-		for _, v := range cur.TX {
-			if v > netPeak {
-				netPeak = v
+			if i < len(cur.TX) && cur.TX[i] > peak {
+				peak = cur.TX[i]
 			}
+			netScales[i] = updateScale(netScales[i], graphPeak, peak, &netZeroFrames[i])
 		}
-		netScale = updateScale(netScale, graphPeak, netPeak, &netZeroFrames)
-		// disk scale: same sticky behaviour as the net scale
-		diskGraphPeak := 0.0
 		for i := range rdSamples {
+			graphPeak, peak := 0.0, 0.0
 			for _, v := range rdSamples[i] {
-				if v > diskGraphPeak {
-					diskGraphPeak = v
+				if v > graphPeak {
+					graphPeak = v
 				}
 			}
 			for _, v := range wrSamples[i] {
-				if v > diskGraphPeak {
-					diskGraphPeak = v
+				if v > graphPeak {
+					graphPeak = v
 				}
 			}
-		}
-		diskPeak := 0.0
-		for _, v := range cur.RD {
-			if v > diskPeak {
-				diskPeak = v
+			if i < len(cur.RD) && cur.RD[i] > peak {
+				peak = cur.RD[i]
 			}
-		}
-		for _, v := range cur.WR {
-			if v > diskPeak {
-				diskPeak = v
+			if i < len(cur.WR) && cur.WR[i] > peak {
+				peak = cur.WR[i]
 			}
+			diskScales[i] = updateScale(diskScales[i], graphPeak, peak, &diskZeroFrames[i])
 		}
-		diskScale = updateScale(diskScale, diskGraphPeak, diskPeak, &diskZeroFrames)
 
 		// availability flags: temperatures are unsupported on macOS
 		hasTemp := cpuTemp != nil || gpuTemp != nil
@@ -706,8 +705,8 @@ func main() {
 				rdv, wrv = rdPer[i], wrPer[i]
 			}
 			addBlock(sideBySide(
-				render.FramedNetChartRows(rdSamples[i], half, diskScale, fmt.Sprintf("%s RD %5.1fM", diskTitle(i), rdv), netR),
-				render.FramedNetChartRows(wrSamples[i], half, diskScale, fmt.Sprintf("%s WR %5.1fM", diskTitle(i), wrv), netR),
+				render.FramedNetChartRows(rdSamples[i], half, diskScales[i], fmt.Sprintf("%s RD %5.1fM", diskTitle(i), rdv), netR),
+				render.FramedNetChartRows(wrSamples[i], half, diskScales[i], fmt.Sprintf("%s WR %5.1fM", diskTitle(i), wrv), netR),
 				W-2*half))
 		}
 		// network charts: one RX | TX pair per physical interface
@@ -721,8 +720,8 @@ func main() {
 				prefix = name
 			}
 			addBlock(sideBySide(
-				render.FramedNetChartRows(rxSamples[i], half, netScale, fmt.Sprintf("%s RX %5.1fM", prefix, rxv), netR),
-				render.FramedNetChartRows(txSamples[i], half, netScale, fmt.Sprintf("%s TX %5.1fM", prefix, txv), netR),
+				render.FramedNetChartRows(rxSamples[i], half, netScales[i], fmt.Sprintf("%s RX %5.1fM", prefix, rxv), netR),
+				render.FramedNetChartRows(txSamples[i], half, netScales[i], fmt.Sprintf("%s TX %5.1fM", prefix, txv), netR),
 				W-2*half))
 		}
 		// bottom line: other sensors as sparklines (green)

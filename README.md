@@ -19,7 +19,8 @@ A fast, flicker-free system monitor for the Linux and macOS terminal, written in
 - **Heat colors**: each bar is shaded from dark green (idle) through olive to dark red (busy), truecolor ANSI
 - **Partial-fill bars** (`▁▂▃▄▅▆▇█`) with 1.25% vertical resolution
 - **Sparklines** for extra sensors (NVMe, system temperature)
-- **Sticky scales**: the net and disk scales grow with traffic and only shrink after the graph scrolls empty — no jittery rescaling
+- **Sticky scales**: each chart pair (a disk's RD/WR, a NIC's RX/TX) keeps its own scale — it grows with traffic and only shrinks after that graph scrolls empty, so a burst on one disk no longer flattens the others
+- **Fixed label budget**: rate labels switch to G/Gb above 999 MB/s, so the scale never pushes the bars sideways
 - **Sampling decoupled from rendering**: a dedicated goroutine reads all sensors at 10 Hz, each frame shows the average over the interval — smooth curves even at a 5 s refresh
 - **Adaptive layout**:
   - horizontal — dynamic resize on terminal width change (`SIGWINCH`)

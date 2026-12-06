@@ -291,13 +291,42 @@ func LegendDot(color, name string) string {
 }
 
 const (
-	netLeftW  = 7 // left MB/s label width ("%5.1fM ", fixed for values < 9999)
-	netRightW = 7 // right megabit label width (" %4dMb")
+	netLeftW  = 7 // left rate label width ("%5.1fM "), fixed budget
+	netRightW = 7 // right rate label width (" %4dMb"), fixed budget
 )
+
+// mbLabel formats a MB/s scale value into exactly netLeftW columns. The
+// unit switches to G above 999 MB/s and the precision drops above 99 MB/s:
+// an overflowing label used to push the bars one column to the right and
+// tear the chart apart whenever the scale grew.
+func mbLabel(v, maxValMB float64) string {
+	switch {
+	case maxValMB >= 1000:
+		return fmt.Sprintf("%5.1fG ", v/1000)
+	case maxValMB >= 100:
+		return fmt.Sprintf("%5.0fM ", v)
+	default:
+		return fmt.Sprintf("%5.1fM ", v)
+	}
+}
+
+// mbitLabel formats the same value as Mbit/s (× 8) into exactly netRightW
+// columns, switching to Gbit above 9999 Mbit/s.
+func mbitLabel(v, maxValMB float64) string {
+	if maxValMB >= 1000 {
+		gb := v * 8 / 1000
+		if maxValMB >= 12500 { // 100 Gbit/s and above: drop the decimal
+			return fmt.Sprintf(" %4.0fGb", gb)
+		}
+		return fmt.Sprintf(" %4.1fGb", gb)
+	}
+	return fmt.Sprintf(" %4dMb", int(v*8))
+}
 
 // FramedNetChartRows renders a network rate chart (MB/s) with a dual
 // scale: left labels in MB/s, right labels in Mbit/s (value × 8), and a
-// custom height in rows.
+// custom height in rows. The scale belongs to a single chart pair, so
+// different disks or NICs keep independent scales.
 // maxValMB — top of the scale in MB/s.
 func FramedNetChartRows(samples []float64, width int, maxValMB float64, title string, nr int) string {
 	if maxValMB <= 0 {
@@ -334,8 +363,8 @@ func FramedNetChartRows(samples []float64, width int, maxValMB float64, title st
 	for r := 0; r < nr; r++ {
 		mbf := maxValMB * float64(nr-r) / float64(nr)
 		out[r+1] = FrameColor + "│" + GreenColor +
-			fmt.Sprintf("%5.1fM ", mbf) + lines[r] + GreenColor +
-			fmt.Sprintf(" %4dMb", int(mbf*8)) + FrameColor + "│"
+			mbLabel(mbf, maxValMB) + lines[r] + GreenColor +
+			mbitLabel(mbf, maxValMB) + FrameColor + "│"
 	}
 	out[nr+1] = FrameColor + "└" + strings.Repeat("─", width-2) + "┘"
 

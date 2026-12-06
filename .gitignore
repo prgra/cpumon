@@ -7,3 +7,5 @@
 *.test
 *.out
 .DS_Store
+# accidental dump file
+/1
