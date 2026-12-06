@@ -53,13 +53,13 @@ cpumon
 
 | Metric | Linux | macOS |
 |---|---|---|
-| CPU load | `/proc/stat` (per-state: user, sys, io, irq) | `sysctl kern.cp_times` |
+| CPU load | `/proc/stat` (per-state: user, sys, io, irq) | `top` stream (1 s aggregate samples) |
 | Memory | `/proc/meminfo` | `hw.memsize` + `vm_stat` |
 | Per-process memory | `/proc/*/smaps_rollup` (Pss, fallback `statm`) | — |
 | GPU load / VRAM | amdgpu sysfs, DRM engines, `nvidia-smi` | — (hidden) |
 | Temperatures | `/sys/class/hwmon/…` | — (hidden, needs SMC) |
 | Disk I/O | `/proc/diskstats` (whole disks only) | `iostat` |
-| Network | `/sys/class/net/*/statistics` (physical NICs only) | `netstat -ib` + `networksetup -listallhardwareports` (hardware ports only, down ports skipped) |
+| Network | `/sys/class/net/*/statistics` (physical NICs only) | `netstat -ib` + `networksetup -listallhardwareports` + `ifconfig` (only hardware ports that are up and own an IPv4 address) |
 
 ## Controls
 

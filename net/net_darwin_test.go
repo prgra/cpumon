@@ -50,7 +50,7 @@ Device: bridge0
 
 func TestParseNetstatWithHardwareWhitelist(t *testing.T) {
 	hw := map[string]string{"en0": "Wi-Fi", "en2": "Thunderbolt Bridge", "bridge0": "Bluetooth PAN"}
-	names, rx, _ := parseNetstat(netstatOutput, hw)
+	names, rx, _ := parseNetstat(netstatOutput, hw, nil)
 	// en2 is down (mtu 0) and bridge0 is virtual → only Wi-Fi survives.
 	if len(names) != 1 || names[0] != "en0" {
 		t.Fatalf("names = %v, want [en0]", names)
@@ -63,7 +63,7 @@ func TestParseNetstatWithHardwareWhitelist(t *testing.T) {
 }
 
 func TestParseNetstatWithoutWhitelist(t *testing.T) {
-	names, _, _ := parseNetstat(netstatOutput, nil)
+	names, _, _ := parseNetstat(netstatOutput, nil, nil)
 	want := map[string]bool{"en0": true, "en1": true}
 	if len(names) != len(want) {
 		t.Fatalf("names = %v, want exactly %v", names, want)
@@ -75,6 +75,53 @@ func TestParseNetstatWithoutWhitelist(t *testing.T) {
 		if isVirtual(n) != "" {
 			t.Errorf("virtual interface %q passed the filter", n)
 		}
+	}
+}
+
+// ifconfigOutput mimics a Mac with Wi-Fi on en0 and a pile of unconfigured
+// Thunderbolt/USB-C en ports: they are UP with mtu 1500 but own no address.
+const ifconfigOutput = `lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	media: autoselect
+	status: inactive
+en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	media: autoselect
+	status: inactive
+en3: flags=8963<UP,BROADCAST,SMART,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1500
+	media: autoselect
+	status: active
+bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	member: en1 flags=3<LEARNING,DISCOVER>
+	member: en3 flags=3<LEARNING,DISCOVER>
+utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+	inet 10.0.0.2 --> 10.0.0.1 netmask 0xffffffff
+`
+
+func TestParseIfconfigActive(t *testing.T) {
+	act := parseIfconfig(ifconfigOutput)
+	want := map[string]bool{"lo0": true, "en0": true, "utun0": true}
+	if len(act) != len(want) {
+		t.Fatalf("active = %v, want %v", act, want)
+	}
+	for n := range want {
+		if !act[n] {
+			t.Errorf("%q missing from active set", n)
+		}
+	}
+}
+
+// Machines whose hardware-port whitelist is useless (every Thunderbolt
+// bridge shows up as a hardware port) still end up with only the
+// address-owning interface tracked.
+func TestParseNetstatActiveFilter(t *testing.T) {
+	hw := map[string]string{"en0": "Wi-Fi", "en1": "Thunderbolt 1", "en2": "Thunderbolt 2", "en3": "Thunderbolt 3"}
+	act := map[string]bool{"en0": true, "lo0": true}
+	names, _, _ := parseNetstat(netstatOutput, hw, act)
+	if len(names) != 1 || names[0] != "en0" {
+		t.Fatalf("names = %v, want [en0]", names)
 	}
 }
 

@@ -35,6 +35,11 @@ type Reader struct {
 	last      time.Time
 	init      bool
 
+	ifMu   sync.Mutex
+	active map[string]bool // interface names that own an IPv4 address
+	actAt  time.Time
+	actOK  bool
+
 	hwMu    sync.Mutex
 	hw      map[string]string // device name -> hardware port ("Wi-Fi", "Ethernet")
 	hwAt    time.Time
@@ -101,14 +106,59 @@ func parseHardwarePorts(out string) map[string]string {
 	return hw
 }
 
+// parseIfconfig extracts the names of interfaces that own at least one
+// IPv4 address. `ifconfig` prints one block per interface starting at
+// column 0 ("en0: flags=...") with indented attribute lines; only blocks
+// containing an "inet " line are considered configured.
+func parseIfconfig(out string) map[string]bool {
+	active := make(map[string]bool)
+	cur := ""
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		if line[0] != ' ' && line[0] != '\t' {
+			name, _, _ := strings.Cut(line, ":")
+			cur = strings.TrimSpace(name)
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if cur != "" && strings.HasPrefix(trimmed, "inet ") {
+			active[cur] = true
+		}
+	}
+	return active
+}
+
+// activeIfaces returns the set of interfaces that own an IPv4 address,
+// cached for hardwareTTL; ifconfig is too expensive to run at 10 Hz.
+// An empty map means "ifconfig unavailable — don't filter by address".
+func (r *Reader) activeIfaces() map[string]bool {
+	r.ifMu.Lock()
+	defer r.ifMu.Unlock()
+	if r.actOK && time.Since(r.actAt) < hardwareTTL {
+		return r.active
+	}
+	out, err := exec.Command("ifconfig").Output()
+	if err != nil {
+		r.active, r.actAt, r.actOK = nil, time.Now(), true
+		return r.active
+	}
+	act := parseIfconfig(string(out))
+	r.active, r.actAt, r.actOK = act, time.Now(), true
+	return act
+}
+
 // parseNetstat filters `netstat -ib` output down to physical interfaces.
 // hw (when non-empty) is the whitelist of hardware port devices; an empty
-// map means "accept everything that is not obviously virtual".
+// map means "accept everything that is not obviously virtual". active
+// (when non-empty) additionally requires the interface to own an IPv4
+// address, which drops the many unconfigured Thunderbolt/USB-C en ports.
 // netstat prints several rows per interface (one per address family), so
 // rows are collapsed by name and the one with the largest byte counters —
 // i.e. the link-level row — wins. Interfaces with mtu 0 (down ports,
 // Thunderbolt/USB-C bridges without a cable) are dropped.
-func parseNetstat(out string, hw map[string]string) (names []string, rx, tx []uint64) {
+func parseNetstat(out string, hw map[string]string, active map[string]bool) (names []string, rx, tx []uint64) {
 	type entry struct {
 		rx, tx uint64
 	}
@@ -131,6 +181,11 @@ func parseNetstat(out string, hw map[string]string) (names []string, rx, tx []ui
 		if len(hw) > 0 {
 			if _, ok := hw[name]; !ok {
 				continue // not a hardware port
+			}
+		}
+		if len(active) > 0 {
+			if _, ok := active[name]; !ok {
+				continue // no IPv4 address: unconfigured hardware port
 			}
 		}
 		nums := f[4:]
@@ -168,7 +223,7 @@ func (r *Reader) scanInterfaces() (names []string, rx, tx []uint64) {
 	if err != nil {
 		return nil, nil, nil
 	}
-	return parseNetstat(string(out), r.hardwarePorts())
+	return parseNetstat(string(out), r.hardwarePorts(), r.activeIfaces())
 }
 
 // Names returns the tracked physical interface names (a copy).
