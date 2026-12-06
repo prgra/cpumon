@@ -42,6 +42,12 @@ go build -o cpumonitor .
 ./cpumonitor
 ```
 
+Or install it straight from the repository (the binary is named `cpumonitor`):
+
+```sh
+go install github.com/prgra/cpumon@latest
+```
+
 ## Data sources
 
 | Metric | Linux | macOS |

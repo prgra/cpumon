@@ -3,12 +3,12 @@ package main
 import (
 	"time"
 
-	"cpumonitor/cpu"
-	"cpumonitor/disk"
-	"cpumonitor/gpu"
-	"cpumonitor/mem"
-	"cpumonitor/net"
-	"cpumonitor/temp"
+	"github.com/prgra/cpumon/cpu"
+	"github.com/prgra/cpumon/disk"
+	"github.com/prgra/cpumon/gpu"
+	"github.com/prgra/cpumon/mem"
+	"github.com/prgra/cpumon/net"
+	"github.com/prgra/cpumon/temp"
 )
 
 // Sample is one instant snapshot of every sensor. Samples are collected at
