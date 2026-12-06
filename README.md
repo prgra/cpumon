@@ -10,7 +10,7 @@ A fast, flicker-free system monitor for the Linux and macOS terminal, written in
   - CPU load, GPU load, memory, VRAM
   - GPU and CPU temperatures (°C) at half height
   - Disk read/write per physical disk (model name and capacity in the title)
-  - Network RX/TX per physical interface with a dual scale: MB/s on the left, Mbit/s on the right
+  - Network RX/TX per physical interface with a dual scale: MB/s on the left, Mbit/s on the right — loopback, tunnels, VPN, bridges and (on macOS) unplugged Thunderbolt/USB-C ports are never charted
 - **Stacked breakdowns** with a colored legend (`●`) under the chart:
   - CPU — `user`, `sys`, `io`, `irq` (the busy share; idle is the gap to 100%)
   - GPU — `gfx`, `vid`, `mem` engines (AMD/Intel via DRM scheduler, NVIDIA via `nvidia-smi`)
@@ -59,7 +59,7 @@ cpumon
 | GPU load / VRAM | amdgpu sysfs, DRM engines, `nvidia-smi` | — (hidden) |
 | Temperatures | `/sys/class/hwmon/…` | — (hidden, needs SMC) |
 | Disk I/O | `/proc/diskstats` (whole disks only) | `iostat` |
-| Network | `/sys/class/net/*/statistics` (physical NICs only) | `netstat -ib` |
+| Network | `/sys/class/net/*/statistics` (physical NICs only) | `netstat -ib` + `networksetup -listallhardwareports` (hardware ports only, down ports skipped) |
 
 ## Controls
 
