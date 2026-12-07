@@ -295,6 +295,12 @@ const (
 	netRightW = 7 // right rate label width (" %4dMb"), fixed budget
 )
 
+// NetLabelW is the total width of the fixed rate labels inside a net/disk
+// chart (left MB/s + right Mbit/s). Callers should size their sample
+// buffers as chartWidth - 2 (frame borders) - NetLabelW so the newest
+// samples are not cut off when the chart is drawn.
+const NetLabelW = netLeftW + netRightW
+
 // mbLabel formats a MB/s scale value into exactly netLeftW columns. The
 // unit switches to G above 999 MB/s and the precision drops above 99 MB/s:
 // an overflowing label used to push the bars one column to the right and
@@ -341,11 +347,14 @@ func FramedNetChartRows(samples []float64, width int, maxValMB float64, title st
 		barCols = 1
 	}
 
-	// pad samples to barCols with zeros
+	// keep the most recent samples: pad with zeros if too few, drop the
+	// oldest columns if the buffer is wider than barCols
 	for len(samples) < barCols {
 		samples = append(samples, 0)
 	}
-	samples = samples[:barCols]
+	if len(samples) > barCols {
+		samples = samples[len(samples)-barCols:]
+	}
 
 	colors := make([]string, barCols)
 	lines := make([]string, nr)

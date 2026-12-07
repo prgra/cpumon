@@ -245,6 +245,12 @@ func main() {
 	hasGPU := gpuReader != nil
 	half := W / 2
 	barW := half - frameW - labelW // bar columns (samples length)
+	// disk/net charts reserve wider fixed labels (MB/s left + Mbit/s right),
+	// so their sample buffers are narrower than the others
+	netBarW := half - frameW - render.NetLabelW
+	if netBarW < 1 {
+		netBarW = 1
+	}
 	sw := (W - 2*sparkPrefixW) / 2 // sparkline columns per sensor
 	cpuBarW := barW                // CPU chart bar columns (full width w/o GPU)
 	if !hasGPU {
@@ -280,8 +286,8 @@ func main() {
 	rxSamples := make([][]float64, len(nicNames))
 	txSamples := make([][]float64, len(nicNames))
 	for i := range rxSamples {
-		rxSamples[i] = make([]float64, barW)
-		txSamples[i] = make([]float64, barW)
+		rxSamples[i] = make([]float64, netBarW)
+		txSamples[i] = make([]float64, netBarW)
 	}
 	// disk names and capacities for the chart titles
 	diskNames := diskReader.Names()
@@ -311,8 +317,8 @@ func main() {
 	rdSamples := make([][]float64, len(diskNames))
 	wrSamples := make([][]float64, len(diskNames))
 	for i := range rdSamples {
-		rdSamples[i] = make([]float64, barW)
-		wrSamples[i] = make([]float64, barW)
+		rdSamples[i] = make([]float64, netBarW)
+		wrSamples[i] = make([]float64, netBarW)
 	}
 	const netMinScale = 1.25 // minimum scale in MB/s = 10 Mbit/s
 	const netIdleRate = 0.05 // below this (MB/s) traffic counts as idle (50 KB/s)
@@ -417,15 +423,21 @@ func main() {
 					vramSamples = resizeSamples(vramSamples, nb)
 					cpuTempSamples = resizeSamples(cpuTempSamples, nb)
 					gpuTempSamples = resizeSamples(gpuTempSamples, nb)
+					barW = nb
+				}
+				if nnb := half - frameW - render.NetLabelW; nnb != netBarW {
+					if nnb < 1 {
+						nnb = 1
+					}
 					for i := range rxSamples {
-						rxSamples[i] = resizeSamples(rxSamples[i], nb)
-						txSamples[i] = resizeSamples(txSamples[i], nb)
+						rxSamples[i] = resizeSamples(rxSamples[i], nnb)
+						txSamples[i] = resizeSamples(txSamples[i], nnb)
 					}
 					for i := range rdSamples {
-						rdSamples[i] = resizeSamples(rdSamples[i], nb)
-						wrSamples[i] = resizeSamples(wrSamples[i], nb)
+						rdSamples[i] = resizeSamples(rdSamples[i], nnb)
+						wrSamples[i] = resizeSamples(wrSamples[i], nnb)
 					}
-					barW = nb
+					netBarW = nnb
 				}
 				if ns := (W - 2*sparkPrefixW) / 2; ns != sw {
 					if ns < 0 {
@@ -498,16 +510,16 @@ func main() {
 				copy(rxSamples[i], rxSamples[i][1:])
 				copy(txSamples[i], txSamples[i][1:])
 				if i < len(cur.RX) {
-					rxSamples[i][barW-1] = cur.RX[i]
-					txSamples[i][barW-1] = cur.TX[i]
+					rxSamples[i][netBarW-1] = cur.RX[i]
+					txSamples[i][netBarW-1] = cur.TX[i]
 				}
 			}
 			for i := range rdSamples {
 				copy(rdSamples[i], rdSamples[i][1:])
 				copy(wrSamples[i], wrSamples[i][1:])
 				if i < len(cur.RD) {
-					rdSamples[i][barW-1] = cur.RD[i]
-					wrSamples[i][barW-1] = cur.WR[i]
+					rdSamples[i][netBarW-1] = cur.RD[i]
+					wrSamples[i][netBarW-1] = cur.WR[i]
 				}
 			}
 		}
@@ -687,11 +699,12 @@ func main() {
 		} else {
 			addBlock(cpuChart) // full-width CPU chart, no right half
 		}
-		// temperature charts: GPU junction | CPU Tctl
+		// temperature charts: CPU Tctl | GPU junction (same order as the
+		// main CPU | GPU row above)
 		if hasTemp {
 			cpuTempChart := render.FramedTempChartRows(cpuTempSamples, half, fmt.Sprintf("CPU Temp %3.0f°C", cpuT), cpuT, tempRows)
 			gpuTempChart := render.FramedTempChartRows(gpuTempSamples, half, fmt.Sprintf("GPU Temp %3.0f°C", gpuT), gpuT, tempRows)
-			addBlock(sideBySide(gpuTempChart, cpuTempChart, W-2*half))
+			addBlock(sideBySide(cpuTempChart, gpuTempChart, W-2*half))
 		}
 		// compact memory charts: Memory | VRAM
 		if hasGPU {
