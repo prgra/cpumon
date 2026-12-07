@@ -112,6 +112,10 @@ render/            charts, frames, legends, colors, sparklines
 tools/shot.py      pty screenshot generator for docs
 ```
 
+## Credits
+
+This project was created with the help of Qwen4.
+
 ## License
 
 MIT
