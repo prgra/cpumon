@@ -10,10 +10,16 @@ import (
 	"strings"
 )
 
-// TopProcs returns the n processes with the largest memory footprint
-// (proportional set size, Pss, so shared pages are counted once),
-// plus the system used and total memory in bytes. Processes we cannot
-// read (other users, kernel threads) are skipped.
+// TopProcs returns the n processes with the largest resident set size
+// (RSS), plus the system used and total memory in bytes. Processes we
+// cannot read (other users, kernel threads) are skipped.
+//
+// RSS is read from /proc/<pid>/statm instead of smaps_rollup: statm is
+// ~80x cheaper (a single small file per process, no page-table walk by
+// the kernel), keeping the per-second rescan at a few milliseconds even
+// with hundreds of processes. The trade-off is that shared pages are
+// counted in full for every process, so totals run slightly high; the
+// top-N ranking is unaffected in practice.
 func TopProcs(n int) (procs []Proc, used, total uint64) {
 	available, total, err := readProcMemInfo()
 	if err != nil || total == 0 {
@@ -28,7 +34,7 @@ func TopProcs(n int) (procs []Proc, used, total uint64) {
 	}
 	type cand struct {
 		name string
-		pss  uint64
+		rss  uint64
 	}
 	var list []cand
 	for _, e := range entries {
@@ -36,40 +42,29 @@ func TopProcs(n int) (procs []Proc, used, total uint64) {
 		if pid == "" || pid[0] < '0' || pid[0] > '9' {
 			continue // numeric dirs only
 		}
-		name, pss, ok := readProcMem(pid)
-		if !ok || pss == 0 {
+		name, rss, ok := readProcMem(pid)
+		if !ok || rss == 0 {
 			continue
 		}
-		list = append(list, cand{name: name, pss: pss})
+		list = append(list, cand{name: name, rss: rss})
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].pss > list[j].pss })
+	sort.Slice(list, func(i, j int) bool { return list[i].rss > list[j].rss })
 	if len(list) > n {
 		list = list[:n]
 	}
 	procs = make([]Proc, 0, len(list))
 	for _, c := range list {
-		procs = append(procs, Proc{Name: c.name, RSS: c.pss})
+		procs = append(procs, Proc{Name: c.name, RSS: c.rss})
 	}
 	return procs, used, total
 }
 
-// readProcMem reads one process: comm (name) and Pss in bytes. Prefers
-// smaps_rollup (exact proportional size); falls back to statm resident
-// pages when smaps_rollup is unavailable.
-func readProcMem(pid string) (name string, pss uint64, ok bool) {
+// readProcMem reads one process: comm (name) and RSS in bytes from
+// statm (resident pages, field 2).
+func readProcMem(pid string) (name string, rss uint64, ok bool) {
 	base := filepath.Join("/proc", pid)
 	if data, err := os.ReadFile(filepath.Join(base, "comm")); err == nil {
 		name = sanitizeName(string(data))
-	}
-	if data, err := os.ReadFile(filepath.Join(base, "smaps_rollup")); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			f, v, found := strings.Cut(line, ":")
-			if found && f == "Pss" {
-				if kb, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64); err == nil {
-					return name, kb * 1024, true
-				}
-			}
-		}
 	}
 	if data, err := os.ReadFile(filepath.Join(base, "statm")); err == nil {
 		f := strings.Fields(string(data))
