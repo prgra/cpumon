@@ -7,8 +7,8 @@ import (
 	"path"
 	"sort"
 	"strconv"
-	"syscall"
 	"strings"
+	"syscall"
 	"unsafe"
 )
 

@@ -51,9 +51,10 @@ func terminalSize() (int, int) {
 // terminal height. chartRows are the bar-row heights of the drawn chart
 // pairs; each pair adds 2 lines (top/bottom frame). The control line and
 // an optional sparkline line (spark) take spark+1 lines. Minimum height
-// = 3 rows.
+// = 5 rows: on terminals that are still too short the frame is scrolled
+// with up/down keys instead of shrinking further.
 func fitChartRows(H, spark int, floors []int, chartRows ...int) []int {
-	const minRows = 3
+	const minRows = 5
 	fixed := 1 + spark + 2*len(chartRows) // control + sparkline + frame borders
 	floor := func(i int) int {
 		if i < len(floors) && floors[i] > minRows {
@@ -200,10 +201,11 @@ func sensorLine(name1 string, t1 float64, s1 []float64, name2 string, t2 float64
 }
 
 // startKeys opens the terminal in raw mode (no echo, no line buffering)
-// and feeds '+','='/'-'/'q' keys into a channel. Returns the channel and a
-// restore function that puts the terminal back and closes the handle.
-// If /dev/tty is unavailable, falls back to stdin; if raw mode fails,
-// keys simply never arrive (monitor still works on a timer).
+// and feeds '+','='/'-' keys plus arrow keys (as 'k'/'j') into a channel.
+// Returns the channel and a restore function that puts the terminal back
+// and closes the handle. If /dev/tty is unavailable, falls back to stdin;
+// if raw mode fails, keys simply never arrive (monitor still works on a
+// timer).
 func main() {
 	cpuReader := cpu.NewReader()
 	memReader := mem.NewReader()
@@ -348,6 +350,7 @@ func main() {
 	sigC := make(chan os.Signal, 1)
 	signal.Notify(sigC, syscall.SIGINT, syscall.SIGTERM)
 	stepIdx := 2 // 500ms default
+	scroll := 0  // first visible frame line when the frame exceeds H
 	timer := time.NewTimer(time.Duration(refreshSteps[stepIdx]) * time.Millisecond)
 	defer timer.Stop()
 	prevW, prevH := -1, -1 // last drawn frame size (for full clear on resize)
@@ -369,6 +372,10 @@ func main() {
 				if stepIdx > 0 {
 					stepIdx--
 				}
+			case 'j': // down
+				scroll++
+			case 'k': // up
+				scroll--
 			}
 			timer.Reset(time.Duration(refreshSteps[stepIdx]) * time.Millisecond)
 		}
@@ -729,6 +736,38 @@ func main() {
 			frame = append(frame, render.GreenColor+sensorLine("NVMe", nvmeT, nvmeSamples, "System", sysT, sysSamples, W))
 		}
 
+		// scrolling: when the frame is taller than the terminal, up/down
+		// keys shift the visible window; a "pos/total" indicator appears in
+		// the header while scrolling is possible
+		maxOff := len(frame) - H
+		if maxOff < 0 {
+			maxOff = 0
+		}
+		if scroll > maxOff {
+			scroll = maxOff
+		}
+		if scroll < 0 {
+			scroll = 0
+		}
+		// lines to draw: when scrolling is possible, the control header stays
+		// pinned at the top (with a "pos/total" indicator) and the frame
+		// body scrolls under it; otherwise the whole frame is drawn as-is
+		draw := frame
+		if maxOff > 0 {
+			pos := fmt.Sprintf(" %d/%d", scroll+1, maxOff+1)
+			shift := W - utf8.RuneCountInString(ctrl+pos)
+			if shift < 0 {
+				shift = 0
+			}
+			last := scroll + H - 1 // header line takes one row
+			if last > len(frame)-1 {
+				last = len(frame) - 1
+			}
+			draw = make([]string, 0, last)
+			draw = append(draw, render.FrameColor+strings.Repeat(" ", shift)+ctrl+pos)
+			draw = append(draw, frame[1:last+1]...)
+		}
+
 		var b strings.Builder
 		b.WriteString("\x1b[H")
 		if W != prevW || H != prevH {
@@ -736,10 +775,10 @@ func main() {
 			prevW, prevH = W, H
 		}
 		b.WriteString("\x1b[40m")
-		for i, line := range frame {
+		for i, line := range draw {
 			b.WriteString(line)
 			b.WriteString("\x1b[K")
-			if i < len(frame)-1 {
+			if i < len(draw)-1 {
 				b.WriteString("\n")
 			}
 		}

@@ -9,8 +9,9 @@ import (
 )
 
 // startKeys opens the terminal in raw mode (no echo, no line buffering)
-// and feeds '+'/'-' keys into a channel. Returns the channel and a
-// restore function that puts the terminal back and closes the handle.
+// and feeds '+'/'-' keys plus arrow keys (mapped to 'k'/'j') into a
+// channel. Returns the channel and a restore function that puts the
+// terminal back and closes the handle.
 // If /dev/tty is unavailable, falls back to stdin; if raw mode fails,
 // keys simply never arrive (monitor still works on a timer).
 // On macOS the termios ioctls are TIOCGETA/TIOCSETA.
@@ -36,14 +37,36 @@ func startKeys() (<-chan rune, func()) {
 	keys := make(chan rune, 8)
 	go func() {
 		buf := make([]byte, 16)
+		esc := 0 // 0 plain, 1 after ESC, 2 after ESC [
 		for {
 			n, rerr := f.Read(buf)
 			if rerr != nil {
 				return // keys channel closed by main via restore
 			}
 			for _, b := range buf[:n] {
+				switch esc {
+				case 1: // ESC seen: only '[' starts a sequence
+					esc = 0
+					if b == '[' {
+						esc = 2
+					}
+					continue
+				case 2: // ESC [ seen: final byte selects the key
+					esc = 0
+					switch b {
+					case 'A':
+						keys <- 'k' // up
+					case 'B':
+						keys <- 'j' // down
+					}
+					continue
+				}
+				if b == 0x1b {
+					esc = 1
+					continue
+				}
 				switch b {
-				case '+', '=', '-':
+				case '+', '=', '-', 'k', 'j':
 					keys <- rune(b)
 				}
 			}

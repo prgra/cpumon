@@ -68,6 +68,8 @@ cpumon
 |---|---|
 | `+` / `=` | increase refresh interval (slower) |
 | `-` | decrease refresh interval (faster) |
+| `↑` / `k` | scroll frame up (short terminals) |
+| `↓` / `j` | scroll frame down (short terminals) |
 | `Ctrl+C` | quit |
 
 ## Layout
