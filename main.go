@@ -51,10 +51,10 @@ func terminalSize() (int, int) {
 // terminal height. chartRows are the bar-row heights of the drawn chart
 // pairs; each pair adds 2 lines (top/bottom frame). The control line and
 // an optional sparkline line (spark) take spark+1 lines. Minimum height
-// = 5 rows: on terminals that are still too short the frame is scrolled
+// = 3 rows: on terminals that are still too short the frame is scrolled
 // with up/down keys instead of shrinking further.
 func fitChartRows(H, spark int, floors []int, chartRows ...int) []int {
-	const minRows = 5
+	const minRows = 3
 	fixed := 1 + spark + 2*len(chartRows) // control + sparkline + frame borders
 	floor := func(i int) int {
 		if i < len(floors) && floors[i] > minRows {
