@@ -131,17 +131,25 @@ func defaultDBPath() string {
 	return "cpumon-history.db"
 }
 
-// tailFloat returns the last n values of s, zero-padded on the left when
-// s is shorter (history windows are right-aligned like live buffers).
-func tailFloat(s []float64, n int) []float64 {
+// histFill returns the last n values of s. When s is shorter than n
+// (zoomed-in history window), each value is repeated to stretch the
+// window across the full chart width instead of padding with zeros,
+// so the trace always fills the chart and stays anchored at the
+// rightmost (cursor) column.
+func histFill(s []float64, n int) []float64 {
 	if n < 1 {
 		return nil
 	}
 	out := make([]float64, n)
 	if len(s) >= n {
 		copy(out, s[len(s)-n:])
-	} else {
-		copy(out[n-len(s):], s)
+		return out
+	}
+	if len(s) == 0 {
+		return out
+	}
+	for i := range out {
+		out[i] = s[i*len(s)/n]
 	}
 	return out
 }
@@ -868,34 +876,34 @@ func main() {
 					return out
 				}
 				viewCPU = [][]float64{
-					tailFloat(col(func(p history.Point) float64 { return p.CPUUser }), cpuBarW),
-					tailFloat(col(func(p history.Point) float64 { return p.CPUSys }), cpuBarW),
-					tailFloat(col(func(p history.Point) float64 { return p.CPUIOWait }), cpuBarW),
-					tailFloat(col(func(p history.Point) float64 { return p.CPUIRQ }), cpuBarW),
+					histFill(col(func(p history.Point) float64 { return p.CPUUser }), cpuBarW),
+					histFill(col(func(p history.Point) float64 { return p.CPUSys }), cpuBarW),
+					histFill(col(func(p history.Point) float64 { return p.CPUIOWait }), cpuBarW),
+					histFill(col(func(p history.Point) float64 { return p.CPUIRQ }), cpuBarW),
 				}
-				viewMem = tailFloat(col(func(p history.Point) float64 { return p.Mem }), memBarW)
+				viewMem = histFill(col(func(p history.Point) float64 { return p.Mem }), memBarW)
 				viewHasProcs = false // process breakdown is not persisted
 				viewGPU = [][]float64{
-					tailFloat(col(func(p history.Point) float64 { return p.GFX }), barW),
-					tailFloat(col(func(p history.Point) float64 { return p.VCN }), barW),
-					tailFloat(col(func(p history.Point) float64 { return p.MEM }), barW),
+					histFill(col(func(p history.Point) float64 { return p.GFX }), barW),
+					histFill(col(func(p history.Point) float64 { return p.VCN }), barW),
+					histFill(col(func(p history.Point) float64 { return p.MEM }), barW),
 				}
-				viewVRAM = tailFloat(col(func(p history.Point) float64 { return p.VRAM }), barW)
-				viewCPUt = tailFloat(col(func(p history.Point) float64 { return p.CPUT }), barW)
-				viewGPUt = tailFloat(col(func(p history.Point) float64 { return p.GPUT }), barW)
-				viewNVME = tailFloat(col(func(p history.Point) float64 { return p.NVMET }), sw)
-				viewSYS = tailFloat(col(func(p history.Point) float64 { return p.SysT }), sw)
+				viewVRAM = histFill(col(func(p history.Point) float64 { return p.VRAM }), barW)
+				viewCPUt = histFill(col(func(p history.Point) float64 { return p.CPUT }), barW)
+				viewGPUt = histFill(col(func(p history.Point) float64 { return p.GPUT }), barW)
+				viewNVME = histFill(col(func(p history.Point) float64 { return p.NVMET }), sw)
+				viewSYS = histFill(col(func(p history.Point) float64 { return p.SysT }), sw)
 				viewRX = make([][]float64, len(nicNames))
 				viewTX = make([][]float64, len(nicNames))
 				for i := range viewRX {
-					viewRX[i] = tailFloat(devCol(i, func(p history.Point) []float64 { return p.RX }), netBarW)
-					viewTX[i] = tailFloat(devCol(i, func(p history.Point) []float64 { return p.TX }), netBarW)
+					viewRX[i] = histFill(devCol(i, func(p history.Point) []float64 { return p.RX }), netBarW)
+					viewTX[i] = histFill(devCol(i, func(p history.Point) []float64 { return p.TX }), netBarW)
 				}
 				viewRD = make([][]float64, len(diskNames))
 				viewWR = make([][]float64, len(diskNames))
 				for i := range viewRD {
-					viewRD[i] = tailFloat(devCol(i, func(p history.Point) []float64 { return p.RD }), netBarW)
-					viewWR[i] = tailFloat(devCol(i, func(p history.Point) []float64 { return p.WR }), netBarW)
+					viewRD[i] = histFill(devCol(i, func(p history.Point) []float64 { return p.RD }), netBarW)
+					viewWR[i] = histFill(devCol(i, func(p history.Point) []float64 { return p.WR }), netBarW)
 				}
 				viewCur = pointToSample(pts[len(pts)-1])
 			}
