@@ -37,7 +37,8 @@ func startKeys() (<-chan rune, func()) {
 	keys := make(chan rune, 8)
 	go func() {
 		buf := make([]byte, 16)
-		esc := 0 // 0 plain, 1 after ESC, 2 after ESC [
+		esc := 0 // 0 plain, 1 after ESC, 2 in CSI (ESC [ ...)
+		csiParam := false // CSI had parameter/intermediate bytes
 		for {
 			n, rerr := f.Read(buf)
 			if rerr != nil {
@@ -49,20 +50,35 @@ func startKeys() (<-chan rune, func()) {
 					esc = 0
 					if b == '[' {
 						esc = 2
+						csiParam = false
 					}
 					continue
-				case 2: // ESC [ seen: final byte selects the key
-					esc = 0
-					switch b {
-					case 'A':
-						keys <- 'k' // up
-					case 'B':
-						keys <- 'j' // down
-					case 'C':
-						keys <- '>' // right: history forward
-					case 'D':
-						keys <- '<' // left: history back
+				case 2: // CSI: consume until the final byte (0x40-0x7e);
+					// only a bare A/B/C/D (no parameters) is an arrow key.
+					// Everything else — mouse wheel / SGR mouse events
+					// (ESC [ < ... M), ESC [ 5 ~ / 6 ~, etc. — is swallowed,
+					// so its digits never leak into the keys channel.
+					if b >= 0x40 && b <= 0x7e {
+						esc = 0
+						if !csiParam {
+							switch b {
+							case 'A':
+								keys <- 'k' // up
+							case 'B':
+								keys <- 'j' // down
+							case 'C':
+								keys <- '>' // right: history forward
+							case 'D':
+								keys <- '<' // left: history back
+							}
+						}
+						continue
 					}
+					if b == 0x1b {
+						esc = 1 // aborted: restart as a fresh ESC
+						continue
+					}
+					csiParam = true // parameter/intermediate byte
 					continue
 				}
 				if b == 0x1b {

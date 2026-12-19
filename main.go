@@ -633,17 +633,21 @@ func main() {
 		return histMode
 	}
 	// histBack moves the cursor back by units tier points (entering
-	// history mode at the latest point first).
-	histBack := func(units int) {
+	// history mode at the latest point first). Returns whether the view
+	// actually changed (history available and entered/moved).
+	histBack := func(units int) bool {
 		if histEnter() {
 			histCursor = histCursor.Add(-time.Duration(units) * history.StepFor(histCursor))
+			return true
 		}
+		return false
 	}
 	// histFwd moves the cursor forward by units tier points; reaching
-	// the latest point returns to live mode.
-	histFwd := func(units int) {
+	// the latest point returns to live mode. Returns whether the view
+	// actually changed (was in history mode and moved/exited).
+	histFwd := func(units int) bool {
 		if !histMode {
-			return
+			return false
 		}
 		if latest, ok, _ := histStore.Latest(); ok {
 			if next := histCursor.Add(time.Duration(units) * history.StepFor(histCursor)); next.Before(latest) {
@@ -654,6 +658,7 @@ func main() {
 		} else {
 			histMode = false
 		}
+		return true
 	}
 	timer := time.NewTimer(time.Duration(refreshSteps[stepIdx]) * time.Millisecond)
 	defer timer.Stop()
@@ -667,35 +672,52 @@ func main() {
 			exit()
 			os.Exit(0)
 		case k := <-keys:
+			// changed tracks whether the key altered the view; a no-op
+			// key (e.g. → in live mode, digits outside history) must not
+			// force an immediate redraw ahead of the refresh timer.
+			changed := true
 			switch k {
 			case '+', '=':
 				if stepIdx < len(refreshSteps)-1 {
 					stepIdx++
+				} else {
+					changed = false
 				}
 			case '-':
 				if stepIdx > 0 {
 					stepIdx--
+				} else {
+					changed = false
 				}
 			case 'j': // down
 				scroll++
 			case 'k': // up
 				scroll--
 			case '<': // history: one page (window) back
-				histBack(histFetchN())
+				changed = histBack(histFetchN())
 			case '>': // history: one page (window) forward
-				histFwd(histFetchN())
+				changed = histFwd(histFetchN())
 			case 'z': // history: one point back
-				histBack(1)
+				changed = histBack(1)
 			case 'x': // history: one point forward
-				histFwd(1)
+				changed = histFwd(1)
 			case '1', '2', '3', '4', '5', '6', '7', '8', '9': // history: scale 1..9
 				if histMode {
 					histZoom = int(k - '0')
+				} else {
+					changed = false
 				}
 			case '\r', '0': // history: return to realtime
-				histMode = false
+				if histMode {
+					histMode = false
+				} else {
+					changed = false
+				}
 			}
 			timer.Reset(time.Duration(refreshSteps[stepIdx]) * time.Millisecond)
+			if !changed {
+				continue // nothing changed: wait for the refresh timer
+			}
 		}
 
 		// dynamic resize: recompute layout on terminal width change,
