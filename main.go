@@ -610,6 +610,7 @@ func main() {
 	signal.Notify(sigC, syscall.SIGINT, syscall.SIGTERM)
 	stepIdx := 2                // 500ms default
 	scroll := 0                 // first visible frame line when the frame exceeds H
+	lastMaxOff := 0             // max scroll offset of the last drawn frame (0 = frame fits)
 	histMode := false           // browsing stored history, not live data
 	var histCursor time.Time    // rightmost visible history point
 	histZoom := 5               // history scale 1..9 (5 = one point per column)
@@ -690,9 +691,17 @@ func main() {
 					changed = false
 				}
 			case 'j': // down
-				scroll++
+				if scroll < lastMaxOff {
+					scroll++
+				} else {
+					changed = false // already at the bottom (or frame fits)
+				}
 			case 'k': // up
-				scroll--
+				if scroll > 0 {
+					scroll--
+				} else {
+					changed = false // already at the top
+				}
 			case '<': // history: one page (window) back
 				changed = histBack(histFetchN())
 			case '>': // history: one page (window) forward
@@ -1215,6 +1224,7 @@ func main() {
 		if maxOff < 0 {
 			maxOff = 0
 		}
+		lastMaxOff = maxOff
 		if scroll > maxOff {
 			scroll = maxOff
 		}
