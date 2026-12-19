@@ -677,16 +677,19 @@ func main() {
 			// key (e.g. → in live mode, digits outside history) must not
 			// force an immediate redraw ahead of the refresh timer.
 			changed := true
+			stepChanged := false // only a step change needs a new timer interval
 			switch k {
 			case '+', '=':
 				if stepIdx < len(refreshSteps)-1 {
 					stepIdx++
+					stepChanged = true
 				} else {
 					changed = false
 				}
 			case '-':
 				if stepIdx > 0 {
 					stepIdx--
+					stepChanged = true
 				} else {
 					changed = false
 				}
@@ -723,7 +726,13 @@ func main() {
 					changed = false
 				}
 			}
-			timer.Reset(time.Duration(refreshSteps[stepIdx]) * time.Millisecond)
+			if stepChanged {
+				// new interval: restart the timer. Other keys must NOT
+				// reset it — a continuous stream of wheel/scroll events
+				// would otherwise starve the refresh ticks and freeze
+				// the charts while scrolling.
+				timer.Reset(time.Duration(refreshSteps[stepIdx]) * time.Millisecond)
+			}
 			if !changed {
 				continue // nothing changed: wait for the refresh timer
 			}
