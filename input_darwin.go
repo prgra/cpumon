@@ -38,7 +38,7 @@ func startKeys() (<-chan rune, func()) {
 	go func() {
 		buf := make([]byte, 16)
 		esc := 0 // 0 plain, 1 after ESC, 2 in CSI (ESC [ ...)
-		csiParam := false // CSI had parameter/intermediate bytes
+		var csiParams []byte // parameter bytes of the current CSI sequence
 		for {
 			n, rerr := f.Read(buf)
 			if rerr != nil {
@@ -50,17 +50,20 @@ func startKeys() (<-chan rune, func()) {
 					esc = 0
 					if b == '[' {
 						esc = 2
-						csiParam = false
+						csiParams = csiParams[:0]
 					}
 					continue
-				case 2: // CSI: consume until the final byte (0x40-0x7e);
-					// only a bare A/B/C/D (no parameters) is an arrow key.
-					// Everything else — mouse wheel / SGR mouse events
-					// (ESC [ < ... M), ESC [ 5 ~ / 6 ~, etc. — is swallowed,
-					// so its digits never leak into the keys channel.
+				case 2: // CSI: consume until the final byte (0x40-0x7e).
+					// Bare A/B/C/D (no parameters) are arrow keys;
+					// ESC [ 5 ~ / 6 ~ (PageDown/PageUp, which many
+					// terminals send for the mouse wheel) and SGR
+					// mouse wheel events (button 64 up / 65 down)
+					// scroll the frame. Everything else — mouse
+					// clicks, other sequences — is swallowed, so its
+					// digits never leak into the keys channel.
 					if b >= 0x40 && b <= 0x7e {
 						esc = 0
-						if !csiParam {
+						if len(csiParams) == 0 {
 							switch b {
 							case 'A':
 								keys <- 'k' // up
@@ -71,6 +74,37 @@ func startKeys() (<-chan rune, func()) {
 							case 'D':
 								keys <- '<' // left: history back
 							}
+						} else {
+							switch b {
+							case '~':
+								switch string(csiParams) {
+								case "5":
+									keys <- 'j' // PageDown / wheel down
+								case "6":
+									keys <- 'k' // PageUp / wheel up
+								}
+							case 'M', 'm': // SGR mouse: first param is the button
+								btn := 0
+								for i, pb := range csiParams {
+									if i == 0 && pb == '<' { // SGR prefix
+										continue
+									}
+									if pb == ';' {
+										break
+									}
+									if pb < '0' || pb > '9' {
+										btn = -1 // not a plain number: ignore
+										break
+									}
+									btn = btn*10 + int(pb-'0')
+								}
+								switch btn {
+								case 64:
+									keys <- 'k' // wheel up
+								case 65:
+									keys <- 'j' // wheel down
+								}
+							}
 						}
 						continue
 					}
@@ -78,7 +112,7 @@ func startKeys() (<-chan rune, func()) {
 						esc = 1 // aborted: restart as a fresh ESC
 						continue
 					}
-					csiParam = true // parameter/intermediate byte
+					csiParams = append(csiParams, b) // parameter/intermediate byte
 					continue
 				}
 				if b == 0x1b {
