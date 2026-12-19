@@ -59,3 +59,31 @@ func stripANSI(s string) string {
 	}
 	return b.String()
 }
+
+func TestOverlayBottom(t *testing.T) {
+	samples := make([]float64, 40)
+	for i := range samples {
+		samples[i] = float64(i % 50)
+	}
+	chart := OverlayBottom(FramedChartRows(samples, 48, "CPU 12%", 5), "max 45% · 1h 82%")
+	lines := strings.Split(chart, "\n")
+	if len(lines) != 7 { // top + 5 rows + bottom
+		t.Fatalf("got %d lines, want 7", len(lines))
+	}
+	for _, l := range lines {
+		if w := len([]rune(stripANSI(l))); w != 48 {
+			t.Fatalf("line width %d, want 48: %q", w, stripANSI(l))
+		}
+	}
+	bottom := stripANSI(lines[len(lines)-2])
+	if !strings.Contains(bottom, "max 45% · 1h 82%") {
+		t.Fatalf("bottom row %q does not contain overlay", bottom)
+	}
+	if strings.Contains(stripANSI(lines[1]), "max 45%") {
+		t.Fatal("overlay leaked into a row above the bottom one")
+	}
+	// too-long text leaves the chart untouched
+	if got := OverlayBottom(FramedChartRows(samples, 12, "X", 3), "max 45% · 1h 82%"); got != FramedChartRows(samples, 12, "X", 3) {
+		t.Fatal("overlong overlay changed the chart")
+	}
+}

@@ -9,3 +9,8 @@
 .DS_Store
 # accidental dump file
 /1
+
+# local history database
+*.db
+*.db-wal
+*.db-shm

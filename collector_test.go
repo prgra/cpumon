@@ -34,10 +34,27 @@ func TestSampleAvg(t *testing.T) {
 
 func TestCollectorPushes(t *testing.T) {
 	// smoke: the collector goroutine starts, pushes and stops cleanly
-	ch, stop := startCollector(nil, nil, nil, nil, nil, nil, nil, nil, 1, nil, 0)
+	ch, _, stop := startCollector(nil, nil, nil, nil, nil, nil, nil, nil, nil, 1, nil, 0)
 	defer stop()
 	time.Sleep(250 * time.Millisecond)
 	if len(ch) == 0 {
 		t.Fatal("no samples collected")
 	}
+}
+
+func TestCollectorHistoryBuckets(t *testing.T) {
+	_, histCh, stop := startCollector(nil, nil, nil, nil, nil, nil, nil, nil, nil, 1, nil, 0)
+	// first 500 ms bucket flushes on rollover; wait for a point
+	select {
+	case p := <-histCh:
+		if p.At.IsZero() {
+			t.Fatal("history point has zero At")
+		}
+		if len(p.RX) != 1 || len(p.TX) != 1 {
+			t.Fatalf("history point RX/TX = %v/%v, want len 1", p.RX, p.TX)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no history point within 2s")
+	}
+	stop()
 }

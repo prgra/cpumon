@@ -16,12 +16,14 @@ A fast, flicker-free system monitor for the Linux and macOS terminal, written in
   - GPU — `gfx`, `vid`, `mem` engines (AMD/Intel via DRM scheduler, NVIDIA via `nvidia-smi`)
   - Memory — the top-10 processes by Pss plus `other`
 - **Multi-vendor GPU**: AMD (amdgpu sysfs) → Intel/any DRM engine → NVIDIA (`nvidia-smi`, cached)
+- **Fan speeds**: CPU and GPU fan RPM (or % on NVIDIA) on the bottom line of the frame
 - **Heat colors**: each bar is shaded from dark green (idle) through olive to dark red (busy), truecolor ANSI
 - **Partial-fill bars** (`▁▂▃▄▅▆▇█`) with 1.25% vertical resolution
 - **Sparklines** for extra sensors (NVMe, system temperature)
 - **Sticky scales**: each chart pair (a disk's RD/WR, a NIC's RX/TX) keeps its own scale — it grows with traffic and only shrinks after that graph scrolls empty, so a burst on one disk no longer flattens the others
 - **Fixed label budget**: rate labels switch to G/Gb above 999 MB/s, so the scale never pushes the bars sideways
 - **Sampling decoupled from rendering**: a dedicated goroutine reads all sensors at 10 Hz, each frame shows the average over the interval — smooth curves even at a 5 s refresh
+- **History in SQLite** (pure-Go driver, no CGO): every 500 ms bucket is persisted to `~/.cache/cpumon/history.db` (override with `-db`, disable with `-db ""`), downsampled into 10 s rows (last day) and 1-minute rows (last month). Press `←` / `→` (or `h` / `l`) to page through the past, `z` / `x` to move exactly one point, and `1`–`9` to change the scale (5 = one point per column). The step follows the tier: 500 ms within the last hour, 10 s within the last day, 1 minute beyond. `Enter` or `0` (or `→` at the latest point) returns to live mode
 - **Adaptive layout**:
   - horizontal — dynamic resize on terminal width change (`SIGWINCH`)
   - vertical — charts shrink down to 3 rows when the terminal is short
@@ -68,6 +70,11 @@ cpumon
 |---|---|
 | `+` / `=` | increase refresh interval (slower) |
 | `-` | decrease refresh interval (faster) |
+| `←` / `h` | history: one page (visible window) back; enters history mode |
+| `→` / `l` | history: one page forward; at the latest point, return to live |
+| `z` / `x` | history: exactly one point back / forward |
+| `1`–`9` | history: scale (zoom) — 5 is one point per column, 6–9 average more points per column, 1–4 show a shorter window |
+| `Enter` / `0` | history: return to realtime |
 | `↑` / `k` | scroll frame up (short terminals) |
 | `↓` / `j` | scroll frame down (short terminals) |
 | `Ctrl+C` | quit |
@@ -100,8 +107,9 @@ NVMe        41°C    ▃▃▃▂▂▁▁System      35°C    ▁▁▁▁▁�
 ## Project layout
 
 ```
-main.go            main loop, layout, buffered rendering
-collector.go       10 Hz sensor sampling goroutine, per-frame averaging
+main.go            main loop, layout, buffered rendering, history browsing
+collector.go       10 Hz sensor sampling goroutine, per-frame averaging, 500 ms history buckets
+history/           SQLite history store: 500 ms / 10 s / 1 min tiers, retention pruning
 input_linux.go     raw terminal mode (Linux termios ioctls)
 input_darwin.go    raw terminal mode (macOS TIOCGETA/TIOCSETA)
 cpu/               CPU load readers (per-OS) + state breakdown

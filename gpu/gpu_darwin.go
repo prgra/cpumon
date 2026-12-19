@@ -25,3 +25,9 @@ func (r *Reader) VramTotal() uint64 { return 0 }
 
 // Engines returns zero values (unsupported on macOS).
 func (r *Reader) Engines() Engines { return Engines{} }
+
+// FanSpeed returns (0, false) (unsupported on macOS).
+func (r *Reader) FanSpeed() (float64, bool) { return 0, false }
+
+// FanUnit returns " RPM" (unsupported on macOS).
+func (r *Reader) FanUnit() string { return " RPM" }

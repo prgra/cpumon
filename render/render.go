@@ -456,6 +456,71 @@ func Sparkline(samples []float64, max float64, width int) string {
 	return b.String()
 }
 
+// OverlayBottom draws text over the bottom data row of a framed chart,
+// right-aligned inside the frame (replacing the rightmost bar cells).
+// The bottom border and all other rows are left untouched. If the text
+// does not fit inside the frame, the chart is returned unchanged.
+func OverlayBottom(chart, text string) string {
+	lines := strings.Split(chart, "\n")
+	if len(lines) < 3 {
+		return chart
+	}
+	i := len(lines) - 2 // last data row, just above the bottom border
+	cells := splitCells(lines[i])
+	if len(cells) < 3 { // need both borders plus at least one inner cell
+		return chart
+	}
+	t := []rune(text)
+	inner := cells[1 : len(cells)-1] // drop left/right borders
+	if len(t) > len(inner) {
+		return chart
+	}
+	var b strings.Builder
+	b.WriteString(cells[0].prefix)
+	b.WriteRune(cells[0].r)
+	for _, c := range inner[:len(inner)-len(t)] {
+		b.WriteString(c.prefix)
+		b.WriteRune(c.r)
+	}
+	b.WriteString("\x1b[97m") // bright white: stands out over the bars
+	b.WriteString(text)
+	b.WriteString(FrameColor)
+	b.WriteRune(cells[len(cells)-1].r)
+	lines[i] = b.String()
+	return strings.Join(lines, "\n")
+}
+
+// cell is one display column of an ANSI-colored line: the SGR sequence
+// preceding it plus the rune itself.
+type cell struct {
+	prefix string
+	r      rune
+}
+
+// splitCells parses s into display cells, keeping ANSI SGR sequences
+// attached to the rune that follows them.
+func splitCells(s string) []cell {
+	r := []rune(s)
+	var out []cell
+	pending := ""
+	for i := 0; i < len(r); i++ {
+		if r[i] == '\x1b' && i+1 < len(r) && r[i+1] == '[' {
+			j := i + 2
+			for j < len(r) && r[j] != 'm' {
+				j++
+			}
+			if j < len(r) {
+				pending += string(r[i : j+1])
+				i = j
+				continue
+			}
+		}
+		out = append(out, cell{pending, r[i]})
+		pending = ""
+	}
+	return out
+}
+
 // TimeAxis renders a time axis of exactly width columns.
 // Labels "%2ds" placed at columns 0, axisStep, 2*axisStep, ... over an
 // all-spaces buffer, so total length is exactly width.

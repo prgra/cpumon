@@ -16,19 +16,21 @@ import (
 const nvidiaPollInterval = time.Second
 
 // nvidiaQueryFields are the CSV fields requested from nvidia-smi:
-// utilization (GPU/encoder/decoder, %), memory used/total (MiB).
-const nvidiaQueryFields = "utilization.gpu,utilization.encoder,utilization.decoder,memory.used,memory.total"
+// utilization (GPU/encoder/decoder, %), memory used/total (MiB), fan speed (%).
+const nvidiaQueryFields = "utilization.gpu,utilization.encoder,utilization.decoder,memory.used,memory.total,fan.speed"
 
 // nvidiaSample is the cached nvidia-smi result.
 type nvidiaSample struct {
-	mu   sync.Mutex
-	last time.Time
-	ok   bool
-	gpu  float64 // % of utilization.gpu
-	enc  float64 // % of utilization.encoder
-	dec  float64 // % of utilization.decoder
-	memU float64 // MiB used
-	memT float64 // MiB total
+	mu    sync.Mutex
+	last  time.Time
+	ok    bool
+	gpu   float64 // % of utilization.gpu
+	enc   float64 // % of utilization.encoder
+	dec   float64 // % of utilization.decoder
+	memU  float64 // MiB used
+	memT  float64 // MiB total
+	fan   float64 // fan speed (%)
+	fanOK bool    // fan.speed parsed ("N/A" on some cards)
 }
 
 // probeNvidia checks that nvidia-smi exists and answers, caching the
@@ -94,4 +96,9 @@ func (r *Reader) nvidiaQuery() {
 	r.nv.dec = pct(f[2])
 	r.nv.memU = mib(f[3])
 	r.nv.memT = mib(f[4])
+	if len(f) > 5 {
+		if v, err := strconv.ParseFloat(strings.TrimSpace(f[5]), 64); err == nil && v >= 0 {
+			r.nv.fan, r.nv.fanOK = v, true
+		}
+	}
 }

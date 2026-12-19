@@ -1,9 +1,12 @@
 package main
 
 import (
+	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -12,7 +15,9 @@ import (
 
 	"github.com/prgra/cpumon/cpu"
 	"github.com/prgra/cpumon/disk"
+	"github.com/prgra/cpumon/fan"
 	"github.com/prgra/cpumon/gpu"
+	"github.com/prgra/cpumon/history"
 	"github.com/prgra/cpumon/mem"
 	"github.com/prgra/cpumon/net"
 	"github.com/prgra/cpumon/render"
@@ -117,6 +122,164 @@ func resizeSamples(s []float64, n int) []float64 {
 	return out
 }
 
+// defaultDBPath is the history database location: the user cache dir
+// (~/.cache/cpumon/history.db), overridable with -db (empty disables).
+func defaultDBPath() string {
+	if dir, err := os.UserCacheDir(); err == nil && dir != "" {
+		return filepath.Join(dir, "cpumon", "history.db")
+	}
+	return "cpumon-history.db"
+}
+
+// tailFloat returns the last n values of s, zero-padded on the left when
+// s is shorter (history windows are right-aligned like live buffers).
+func tailFloat(s []float64, n int) []float64 {
+	if n < 1 {
+		return nil
+	}
+	out := make([]float64, n)
+	if len(s) >= n {
+		copy(out, s[len(s)-n:])
+	} else {
+		copy(out[n-len(s):], s)
+	}
+	return out
+}
+
+// histZoomParams maps a zoom level 1..9 (5 = default, one point per
+// column) to how many stored points to fetch and how many to average
+// into one chart column. Zooming out (6..9) doubles the aggregation per
+// level; zooming in (1..4) halves the fetched window per level.
+func histZoomParams(zoom, need int) (fetch, group int) {
+	if zoom >= 5 {
+		group = 1 << (zoom - 5)
+		return need * group, group
+	}
+	fetch = need >> (5 - zoom)
+	if fetch < 1 {
+		fetch = 1
+	}
+	return fetch, 1
+}
+
+// averagePoints returns the element-wise average of pts (used to
+// downsample a fetched history window when zoomed out).
+func averagePoints(pts []history.Point) history.Point {
+	if len(pts) == 0 {
+		return history.Point{}
+	}
+	avg := pts[0]
+	for _, p := range pts[1:] {
+		avg.CPUUser += p.CPUUser
+		avg.CPUSys += p.CPUSys
+		avg.CPUIOWait += p.CPUIOWait
+		avg.CPUIRQ += p.CPUIRQ
+		avg.GFX += p.GFX
+		avg.VCN += p.VCN
+		avg.MEM += p.MEM
+		avg.Mem += p.Mem
+		avg.VRAM += p.VRAM
+		avg.CPUT += p.CPUT
+		avg.GPUT += p.GPUT
+		avg.NVMET += p.NVMET
+		avg.SysT += p.SysT
+		for i := range avg.RX {
+			if i < len(p.RX) {
+				avg.RX[i] += p.RX[i]
+				avg.TX[i] += p.TX[i]
+			}
+		}
+		for i := range avg.RD {
+			if i < len(p.RD) {
+				avg.RD[i] += p.RD[i]
+				avg.WR[i] += p.WR[i]
+			}
+		}
+	}
+	f := float64(len(pts))
+	avg.CPUUser /= f
+	avg.CPUSys /= f
+	avg.CPUIOWait /= f
+	avg.CPUIRQ /= f
+	avg.GFX /= f
+	avg.VCN /= f
+	avg.MEM /= f
+	avg.Mem /= f
+	avg.VRAM /= f
+	avg.CPUT /= f
+	avg.GPUT /= f
+	avg.NVMET /= f
+	avg.SysT /= f
+	for i := range avg.RX {
+		avg.RX[i] /= f
+		avg.TX[i] /= f
+	}
+	for i := range avg.RD {
+		avg.RD[i] /= f
+		avg.WR[i] /= f
+	}
+	return avg
+}
+
+// maxOf returns the largest value in s (0 for an empty slice).
+func maxOf(s []float64) float64 {
+	m := 0.0
+	for _, v := range s {
+		if v > m {
+			m = v
+		}
+	}
+	return m
+}
+
+// stackedMax returns the largest per-column total across stacked
+// segment slices (e.g. CPU user+sys+io+irq).
+func stackedMax(segs [][]float64) float64 {
+	m := 0.0
+	for i := 0; i < len(segs[0]); i++ {
+		sum := 0.0
+		for _, seg := range segs {
+			if i < len(seg) {
+				sum += seg[i]
+			}
+		}
+		if sum > m {
+			m = sum
+		}
+	}
+	return m
+}
+
+// fmtRate formats a MB/s rate compactly: "12.3M" or "1.2G".
+func fmtRate(v float64) string {
+	if v >= 1000 {
+		return fmt.Sprintf("%.1fG", v/1000)
+	}
+	return fmt.Sprintf("%.1fM", v)
+}
+
+// maxOverlay builds the overlay text for a chart: "max X · 1h Y" (or
+// just "max X" when no hour data is available). format renders one value.
+func maxOverlay(chartMax, hourMax float64, haveHour bool, format func(float64) string) string {
+	if haveHour {
+		return fmt.Sprintf("max %s · 1h %s", format(chartMax), format(hourMax))
+	}
+	return fmt.Sprintf("max %s", format(chartMax))
+}
+
+// pointToSample converts a stored history point back into a Sample for
+// chart titles (process breakdown is not persisted).
+func pointToSample(p history.Point) Sample {
+	return Sample{
+		At:  p.At,
+		CPU: cpu.Breakdown{User: p.CPUUser, System: p.CPUSys, IOWait: p.CPUIOWait, IRQ: p.CPUIRQ},
+		GPU: gpu.Engines{GFX: p.GFX, VCN: p.VCN, MEM: p.MEM},
+		Mem: p.Mem, VRAM: p.VRAM,
+		CPUT: p.CPUT, GPUT: p.GPUT, NVMET: p.NVMET, SysT: p.SysT,
+		RX: p.RX, TX: p.TX, RD: p.RD, WR: p.WR,
+	}
+}
+
 // procColors colors the memory chart stack by process rank (top 10).
 var procColors = []string{
 	"\x1b[32m", // green
@@ -187,6 +350,52 @@ func updateScale(scale float64, graphPeak, curPeak float64, zeroFrames *int) flo
 
 // labelLine was removed: chart captions now live inside the frame tops.
 
+// fanSparkLine builds the bottom fan line: one segment per existing fan
+// with its speed and sparkline, total width exactly W (like sensorLine).
+// Values are live readings (not history). gpuUnit is " RPM" or "%"
+// (NVIDIA fan.speed); sparklines scale to 5000 RPM (or 100%).
+func fanSparkLine(cpuFan float64, cpuS []float64, gpuFan float64, gpuS []float64, hasCPU, hasGPU bool, gpuUnit string, W int) string {
+	const fanMaxRPM = 5000.0
+	var parts []string
+	pw := 0
+	n := 0
+	if hasCPU {
+		p := fmt.Sprintf("%-8s %5.0f RPM ", "CPU fan", cpuFan)
+		parts = append(parts, p)
+		pw += utf8.RuneCountInString(p)
+		n++
+	}
+	if hasGPU {
+		p := fmt.Sprintf("%-8s %5.0f%s ", "GPU fan", gpuFan, gpuUnit)
+		parts = append(parts, p)
+		pw += utf8.RuneCountInString(p)
+		n++
+	}
+	if n == 0 {
+		return ""
+	}
+	sw := (W - pw) / n
+	if sw < 0 {
+		sw = 0
+	}
+	var b strings.Builder
+	i := 0
+	if hasCPU {
+		b.WriteString(parts[i])
+		b.WriteString(render.Sparkline(cpuS, fanMaxRPM, sw))
+		i++
+	}
+	if hasGPU {
+		gpuMax := fanMaxRPM
+		if gpuUnit == "%" {
+			gpuMax = 100
+		}
+		b.WriteString(parts[i])
+		b.WriteString(render.Sparkline(gpuS, gpuMax, sw))
+	}
+	return b.String()
+}
+
 // sensorLine builds the bottom line: two sensors with temperature and
 // sparkline each, total width exactly W.
 func sensorLine(name1 string, t1 float64, s1 []float64, name2 string, t2 float64, s2 []float64, W int) string {
@@ -207,6 +416,9 @@ func sensorLine(name1 string, t1 float64, s1 []float64, name2 string, t2 float64
 // if raw mode fails, keys simply never arrive (monitor still works on a
 // timer).
 func main() {
+	dbPath := flag.String("db", defaultDBPath(), "history database path (empty disables history)")
+	flag.Parse()
+
 	cpuReader := cpu.NewReader()
 	memReader := mem.NewReader()
 	gpuReader := gpu.NewReader()
@@ -214,6 +426,9 @@ func main() {
 	gpuTemp := temp.NewSensor("amdgpu", "junction")
 	nvmeTemp := temp.NewSensor("nvme", "Composite")
 	sysTemp := temp.NewSensor("acpitz", "")
+	cpuFan := fan.NewCPUFan()
+	_, gpuFanAvail := gpuReader.FanSpeed() // probe once: caches the hwmon path
+	gpuFanUnit := gpuReader.FanUnit()
 	netReader := net.NewReader()
 	diskReader := disk.NewReader()
 
@@ -278,6 +493,8 @@ func main() {
 	gpuTempSamples := make([]float64, barW)
 	nvmeSamples := make([]float64, sw)
 	sysSamples := make([]float64, sw)
+	cpuFanSamples := make([]float64, sw)
+	gpuFanSamples := make([]float64, sw)
 	// one RX/TX history per physical network interface
 	nicNames := netReader.Names()
 	if len(nicNames) == 0 {
@@ -336,17 +553,45 @@ func main() {
 	}
 	diskZeroFrames := make([]int, len(diskNames))
 
+	// history store: 500 ms points are persisted (plus 10 s / 1 min
+	// tiers derived from them) so ←/→ can rewind through the past.
+	// A failed open degrades to live-only mode.
+	var histStore *history.Store
+	if *dbPath != "" {
+		if s, err := history.Open(*dbPath, nicNames, diskNames); err != nil {
+			fmt.Fprintf(os.Stderr, "cpumon: history disabled: %v\n", err)
+		} else {
+			histStore = s
+		}
+	}
+
 	// sensors are collected in a separate goroutine at 10 Hz; the render
 	// loop averages the samples received since its previous frame
-	samplesCh, stopCollector := startCollector(cpuReader, memReader, gpuReader,
-		cpuTemp, gpuTemp, nvmeTemp, sysTemp, netReader, len(nicNames),
+	samplesCh, histCh, stopCollector := startCollector(cpuReader, memReader, gpuReader,
+		cpuTemp, gpuTemp, nvmeTemp, sysTemp, cpuFan, netReader, len(nicNames),
 		diskReader, len(diskNames))
+	var histWriterDone chan struct{}
+	if histStore != nil {
+		histWriterDone = make(chan struct{})
+		go func() {
+			defer close(histWriterDone)
+			for p := range histCh {
+				_ = histStore.Record(p) // a failed write must not stop the monitor
+			}
+		}()
+	}
 
 	keys, restoreKeys := startKeys()
 	// alternate screen buffer + hidden cursor while running
 	fmt.Print("\x1b[?1049h\x1b[?25l")
 	exit := func() {
 		stopCollector()
+		if histWriterDone != nil {
+			<-histWriterDone // drain remaining 500 ms buckets
+		}
+		if histStore != nil {
+			_ = histStore.Close()
+		}
 		restoreKeys()
 		// restore main screen buffer + cursor
 		fmt.Print("\x1b[?25h\x1b[?1049l")
@@ -355,8 +600,53 @@ func main() {
 	// on default signal exit)
 	sigC := make(chan os.Signal, 1)
 	signal.Notify(sigC, syscall.SIGINT, syscall.SIGTERM)
-	stepIdx := 2 // 500ms default
-	scroll := 0  // first visible frame line when the frame exceeds H
+	stepIdx := 2                // 500ms default
+	scroll := 0                 // first visible frame line when the frame exceeds H
+	histMode := false           // browsing stored history, not live data
+	var histCursor time.Time    // rightmost visible history point
+	histZoom := 5               // history scale 1..9 (5 = one point per column)
+	var hourMax history.HourMax // per-metric maxima over the last hour
+	var hourMaxAt time.Time     // last HourMax refresh (5 s throttle)
+	// histFetchN is the number of tier points in the visible history
+	// window at the current zoom (one page for ←/→).
+	histFetchN := func() int {
+		fetch, _ := histZoomParams(histZoom, max(cpuBarW, barW, netBarW, sw))
+		return fetch
+	}
+	histEnter := func() bool {
+		if histStore == nil {
+			return false
+		}
+		if !histMode {
+			if latest, ok, _ := histStore.Latest(); ok {
+				histMode, histCursor = true, latest
+			}
+		}
+		return histMode
+	}
+	// histBack moves the cursor back by units tier points (entering
+	// history mode at the latest point first).
+	histBack := func(units int) {
+		if histEnter() {
+			histCursor = histCursor.Add(-time.Duration(units) * history.StepFor(histCursor))
+		}
+	}
+	// histFwd moves the cursor forward by units tier points; reaching
+	// the latest point returns to live mode.
+	histFwd := func(units int) {
+		if !histMode {
+			return
+		}
+		if latest, ok, _ := histStore.Latest(); ok {
+			if next := histCursor.Add(time.Duration(units) * history.StepFor(histCursor)); next.Before(latest) {
+				histCursor = next
+			} else {
+				histMode = false
+			}
+		} else {
+			histMode = false
+		}
+	}
 	timer := time.NewTimer(time.Duration(refreshSteps[stepIdx]) * time.Millisecond)
 	defer timer.Stop()
 	prevW, prevH := -1, -1 // last drawn frame size (for full clear on resize)
@@ -382,6 +672,20 @@ func main() {
 				scroll++
 			case 'k': // up
 				scroll--
+			case '<': // history: one page (window) back
+				histBack(histFetchN())
+			case '>': // history: one page (window) forward
+				histFwd(histFetchN())
+			case 'z': // history: one point back
+				histBack(1)
+			case 'x': // history: one point forward
+				histFwd(1)
+			case '1', '2', '3', '4', '5', '6', '7', '8', '9': // history: scale 1..9
+				if histMode {
+					histZoom = int(k - '0')
+				}
+			case '\r', '0': // history: return to realtime
+				histMode = false
 			}
 			timer.Reset(time.Duration(refreshSteps[stepIdx]) * time.Millisecond)
 		}
@@ -445,6 +749,8 @@ func main() {
 					}
 					nvmeSamples = resizeSamples(nvmeSamples, ns)
 					sysSamples = resizeSamples(sysSamples, ns)
+					cpuFanSamples = resizeSamples(cpuFanSamples, ns)
+					gpuFanSamples = resizeSamples(gpuFanSamples, ns)
 					sw = ns
 				}
 			}
@@ -457,17 +763,6 @@ func main() {
 		if nSamples > 0 {
 			cur = avg
 		}
-		cpuB := cur.CPU
-		cpuLoad := cpuB.User + cpuB.System + cpuB.IOWait + cpuB.IRQ
-		memLoad := cur.Mem
-		gpuLoad := cur.GPU.GFX
-		vramLoad := cur.VRAM
-		cpuT := cur.CPUT
-		gpuT := cur.GPUT
-		nvmeT := cur.NVMET
-		sysT := cur.SysT
-		rxPer, txPer := cur.RX, cur.TX
-		rdPer, wrPer := cur.RD, cur.WR
 		if nSamples > 0 {
 			// shift left, add the averaged sample at end
 			cpuSegs := [4]float64{cur.CPU.User, cur.CPU.System, cur.CPU.IOWait, cur.CPU.IRQ}
@@ -506,6 +801,10 @@ func main() {
 			nvmeSamples[sw-1] = cur.NVMET
 			copy(sysSamples, sysSamples[1:])
 			sysSamples[sw-1] = cur.SysT
+			copy(cpuFanSamples, cpuFanSamples[1:])
+			cpuFanSamples[sw-1] = cur.CPFan
+			copy(gpuFanSamples, gpuFanSamples[1:])
+			gpuFanSamples[sw-1] = cur.GPFan
 			for i := range rxSamples {
 				copy(rxSamples[i], rxSamples[i][1:])
 				copy(txSamples[i], txSamples[i][1:])
@@ -523,49 +822,138 @@ func main() {
 				}
 			}
 		}
+		// View selection: live buffers, or a stored-history window when
+		// browsing. Live buffers keep shifting in the background either
+		// way, so returning to live is seamless.
+		viewCPU := cpuSamples
+		viewMem := memSamples
+		viewMemStacks := memStacks
+		viewGPU := gpuSamples
+		viewVRAM := vramSamples
+		viewCPUt := cpuTempSamples
+		viewGPUt := gpuTempSamples
+		viewNVME := nvmeSamples
+		viewSYS := sysSamples
+		viewRX := rxSamples
+		viewTX := txSamples
+		viewRD := rdSamples
+		viewWR := wrSamples
+		viewCur := cur
+		viewHasProcs := len(cur.Procs) > 0 && cur.ProcTotal > 0
+		if histMode && histStore != nil {
+			fetch, group := histZoomParams(histZoom, max(cpuBarW, barW, netBarW, sw))
+			pts, _, err := histStore.Window(histCursor, fetch)
+			if err == nil && len(pts) > 0 {
+				if group > 1 { // zoomed out: average groups into one column
+					grouped := make([]history.Point, 0, (len(pts)+group-1)/group)
+					for i := 0; i < len(pts); i += group {
+						grouped = append(grouped, averagePoints(pts[i:min(i+group, len(pts))]))
+					}
+					pts = grouped
+				}
+				col := func(get func(history.Point) float64) []float64 {
+					out := make([]float64, len(pts))
+					for i, p := range pts {
+						out[i] = get(p)
+					}
+					return out
+				}
+				devCol := func(idx int, get func(history.Point) []float64) []float64 {
+					out := make([]float64, len(pts))
+					for i, p := range pts {
+						if idx < len(get(p)) {
+							out[i] = get(p)[idx]
+						}
+					}
+					return out
+				}
+				viewCPU = [][]float64{
+					tailFloat(col(func(p history.Point) float64 { return p.CPUUser }), cpuBarW),
+					tailFloat(col(func(p history.Point) float64 { return p.CPUSys }), cpuBarW),
+					tailFloat(col(func(p history.Point) float64 { return p.CPUIOWait }), cpuBarW),
+					tailFloat(col(func(p history.Point) float64 { return p.CPUIRQ }), cpuBarW),
+				}
+				viewMem = tailFloat(col(func(p history.Point) float64 { return p.Mem }), memBarW)
+				viewHasProcs = false // process breakdown is not persisted
+				viewGPU = [][]float64{
+					tailFloat(col(func(p history.Point) float64 { return p.GFX }), barW),
+					tailFloat(col(func(p history.Point) float64 { return p.VCN }), barW),
+					tailFloat(col(func(p history.Point) float64 { return p.MEM }), barW),
+				}
+				viewVRAM = tailFloat(col(func(p history.Point) float64 { return p.VRAM }), barW)
+				viewCPUt = tailFloat(col(func(p history.Point) float64 { return p.CPUT }), barW)
+				viewGPUt = tailFloat(col(func(p history.Point) float64 { return p.GPUT }), barW)
+				viewNVME = tailFloat(col(func(p history.Point) float64 { return p.NVMET }), sw)
+				viewSYS = tailFloat(col(func(p history.Point) float64 { return p.SysT }), sw)
+				viewRX = make([][]float64, len(nicNames))
+				viewTX = make([][]float64, len(nicNames))
+				for i := range viewRX {
+					viewRX[i] = tailFloat(devCol(i, func(p history.Point) []float64 { return p.RX }), netBarW)
+					viewTX[i] = tailFloat(devCol(i, func(p history.Point) []float64 { return p.TX }), netBarW)
+				}
+				viewRD = make([][]float64, len(diskNames))
+				viewWR = make([][]float64, len(diskNames))
+				for i := range viewRD {
+					viewRD[i] = tailFloat(devCol(i, func(p history.Point) []float64 { return p.RD }), netBarW)
+					viewWR[i] = tailFloat(devCol(i, func(p history.Point) []float64 { return p.WR }), netBarW)
+				}
+				viewCur = pointToSample(pts[len(pts)-1])
+			}
+		}
+		cpuB := viewCur.CPU
+		cpuLoad := cpuB.User + cpuB.System + cpuB.IOWait + cpuB.IRQ
+		memLoad := viewCur.Mem
+		gpuLoad := viewCur.GPU.GFX
+		vramLoad := viewCur.VRAM
+		cpuT := viewCur.CPUT
+		gpuT := viewCur.GPUT
+		nvmeT := viewCur.NVMET
+		sysT := viewCur.SysT
+		rxPer, txPer := viewCur.RX, viewCur.TX
+		rdPer, wrPer := viewCur.RD, viewCur.WR
 		// net/disk scales: one pair per chart pair. Each scale grows when
 		// its own traffic needs it and stays put until that graph is empty —
 		// every drawn column must scroll out or decay below netIdleRate
 		// (the current rate alone is not enough: the peak may still be
 		// visible mid-graph). Independent scales keep a burst on one disk
 		// or NIC from rescaling the others.
-		for i := range rxSamples {
+		for i := range viewRX {
 			graphPeak, peak := 0.0, 0.0
-			for _, v := range rxSamples[i] {
+			for _, v := range viewRX[i] {
 				if v > graphPeak {
 					graphPeak = v
 				}
 			}
-			for _, v := range txSamples[i] {
+			for _, v := range viewTX[i] {
 				if v > graphPeak {
 					graphPeak = v
 				}
 			}
-			if i < len(cur.RX) && cur.RX[i] > peak {
-				peak = cur.RX[i]
+			if i < len(rxPer) && rxPer[i] > peak {
+				peak = rxPer[i]
 			}
-			if i < len(cur.TX) && cur.TX[i] > peak {
-				peak = cur.TX[i]
+			if i < len(txPer) && txPer[i] > peak {
+				peak = txPer[i]
 			}
 			netScales[i] = updateScale(netScales[i], graphPeak, peak, &netZeroFrames[i])
 		}
-		for i := range rdSamples {
+		for i := range viewRD {
 			graphPeak, peak := 0.0, 0.0
-			for _, v := range rdSamples[i] {
+			for _, v := range viewRD[i] {
 				if v > graphPeak {
 					graphPeak = v
 				}
 			}
-			for _, v := range wrSamples[i] {
+			for _, v := range viewWR[i] {
 				if v > graphPeak {
 					graphPeak = v
 				}
 			}
-			if i < len(cur.RD) && cur.RD[i] > peak {
-				peak = cur.RD[i]
+			if i < len(rdPer) && rdPer[i] > peak {
+				peak = rdPer[i]
 			}
-			if i < len(cur.WR) && cur.WR[i] > peak {
-				peak = cur.WR[i]
+			if i < len(wrPer) && wrPer[i] > peak {
+				peak = wrPer[i]
 			}
 			diskScales[i] = updateScale(diskScales[i], graphPeak, peak, &diskZeroFrames[i])
 		}
@@ -579,6 +967,10 @@ func main() {
 		sparkLines := 0
 		if hasSpark {
 			sparkLines = 1
+		}
+		hasFan := cpuFan != nil || gpuFanAvail
+		if hasFan {
+			sparkLines++ // fan-speed line below the sparkline
 		}
 		var pairs []int  // base rows per drawn chart pair, in draw order
 		var floors []int // per-pair shrink floors (0 = default 3)
@@ -620,6 +1012,17 @@ func main() {
 			}
 		}
 
+		// hour maxima are recomputed at most every 5 s (one scan of the
+		// fast tier) and overlaid on the bottom row of every chart.
+		if histStore != nil && time.Since(hourMaxAt) > 5*time.Second {
+			if m, err := histStore.HourMax(); err == nil {
+				hourMax = m
+			}
+			hourMaxAt = time.Now()
+		}
+		pctFmt := func(v float64) string { return fmt.Sprintf("%.0f%%", v) }
+		tempFmt := func(v float64) string { return fmt.Sprintf("%.0f°C", v) }
+
 		cpuW := half
 		if !hasGPU {
 			cpuW = W // no GPU: the CPU chart spans the full terminal width
@@ -637,47 +1040,55 @@ func main() {
 		cpuSegSamples := make([][]render.StackSegment, cpuBarW)
 		for i := range cpuSegSamples {
 			cpuSegSamples[i] = []render.StackSegment{
-				{Color: render.StackUserColor, Value: cpuSamples[0][i]},
-				{Color: render.StackSysColor, Value: cpuSamples[1][i]},
-				{Color: render.StackIOColor, Value: cpuSamples[2][i]},
-				{Color: render.StackIRQColor, Value: cpuSamples[3][i]},
+				{Color: render.StackUserColor, Value: viewCPU[0][i]},
+				{Color: render.StackSysColor, Value: viewCPU[1][i]},
+				{Color: render.StackIOColor, Value: viewCPU[2][i]},
+				{Color: render.StackIRQColor, Value: viewCPU[3][i]},
 			}
 		}
-		cpuChart := render.FramedStackedRows(cpuSegSamples, cpuW,
+		cpuChart := render.OverlayBottom(render.FramedStackedRows(cpuSegSamples, cpuW,
 			fmt.Sprintf("CPU %3.0f%%", cpuLoad)+infoSuffix(cpuModel),
-			cpuRows, strings.TrimRight(cpuLegend, " "))
+			cpuRows, strings.TrimRight(cpuLegend, " ")),
+			maxOverlay(stackedMax(viewCPU), hourMax.CPUTotal, hourMax.Have, pctFmt))
 		memW := half
 		if !hasGPU {
 			memW = W // no GPU: the Memory chart spans the full terminal width
 		}
 		memTitle := fmt.Sprintf("Memory %3.0f%%", memLoad) + infoSuffix(memInfo)
 		var memChart string
-		if len(cur.Procs) > 0 && cur.ProcTotal > 0 {
+		if viewHasProcs {
 			// stacked by process: top-10 apps + grey "other"
 			memLegend := ""
-			for i, p := range cur.Procs {
+			for i, p := range viewCur.Procs {
 				memLegend += render.LegendDot(procColors[i%len(procColors)], shortProcName(p.Name, 6))
 			}
 			memLegend += render.LegendDot(render.StackOtherColor, "other")
-			memChart = render.FramedStackedRows(memStacks, memW, memTitle,
-				memR, strings.TrimRight(memLegend, " "))
+			memChart = render.OverlayBottom(render.FramedStackedRows(viewMemStacks, memW, memTitle,
+				memR, strings.TrimRight(memLegend, " ")),
+				maxOverlay(maxOf(viewMem), hourMax.Mem, hourMax.Have, pctFmt))
 		} else {
-			memChart = render.FramedChartRows(memSamples, memW, memTitle, memR)
+			memChart = render.OverlayBottom(render.FramedChartRows(viewMem, memW, memTitle, memR),
+				maxOverlay(maxOf(viewMem), hourMax.Mem, hourMax.Have, pctFmt))
 		}
 		var gpuChart, vramChart string
 		if hasGPU {
 			gpuSegSamples := make([][]render.StackSegment, barW)
 			for i := range gpuSegSamples {
 				gpuSegSamples[i] = []render.StackSegment{
-					{Color: render.StackGFXColor, Value: gpuSamples[0][i]},
-					{Color: render.StackVIDColor, Value: gpuSamples[1][i]},
-					{Color: render.StackMEMColor, Value: gpuSamples[2][i]},
+					{Color: render.StackGFXColor, Value: viewGPU[0][i]},
+					{Color: render.StackVIDColor, Value: viewGPU[1][i]},
+					{Color: render.StackMEMColor, Value: viewGPU[2][i]},
 				}
 			}
-			gpuChart = render.FramedStackedRows(gpuSegSamples, half,
+			gpuChart = render.OverlayBottom(render.FramedStackedRows(gpuSegSamples, half,
 				fmt.Sprintf("GPU %3.0f%%", gpuLoad)+infoSuffix(gpuName),
-				cpuRows, strings.TrimRight(gpuLegend, " "))
-			vramChart = render.FramedChartRows(vramSamples, half, fmt.Sprintf("GPU Memory %3.0f%%", vramLoad)+infoSuffix(vramInfo), memR)
+				cpuRows, strings.TrimRight(gpuLegend, " ")),
+				// GPU engines are independent blocks (gfx/vid/mem), so their
+			// stacked sum can exceed 100; the chart clips at 100, so do
+			// the same for the overlay instead of reporting e.g. 143%.
+			maxOverlay(math.Min(stackedMax(viewGPU), 100), hourMax.GPUSum, hourMax.Have, pctFmt))
+			vramChart = render.OverlayBottom(render.FramedChartRows(viewVRAM, half, fmt.Sprintf("GPU Memory %3.0f%%", vramLoad)+infoSuffix(vramInfo), memR),
+				maxOverlay(maxOf(viewVRAM), hourMax.VRAM, hourMax.Have, pctFmt))
 		}
 		// build the whole frame in a buffer, then emit it with a single
 		// write — no intermediate states, no flicker. Cursor jumps home;
@@ -688,7 +1099,12 @@ func main() {
 		// terminal and make the frame jump); \x1b[J erases everything below.
 		var frame []string
 		ctrl := fmt.Sprintf(" = %dms - ", refreshSteps[stepIdx])
-		hdr := strings.Repeat(" ", W-utf8.RuneCountInString(ctrl)) + ctrl
+		histHdr := ""
+		if histMode {
+			span := time.Duration(histFetchN()) * history.StepFor(histCursor)
+			histHdr = fmt.Sprintf("HIST %s · %s · zoom %d · span %s · ←/→ page · z/x ±1 ", histCursor.Format("15:04:05.000"), history.StepFor(histCursor), histZoom, span)
+		}
+		hdr := histHdr + strings.Repeat(" ", max(0, W-utf8.RuneCountInString(histHdr)-utf8.RuneCountInString(ctrl))) + ctrl
 		frame = append(frame, render.FrameColor+hdr)
 		addBlock := func(block string) {
 			frame = append(frame, strings.Split(strings.TrimSuffix(block, "\n"), "\n")...)
@@ -702,8 +1118,10 @@ func main() {
 		// temperature charts: CPU Tctl | GPU junction (same order as the
 		// main CPU | GPU row above)
 		if hasTemp {
-			cpuTempChart := render.FramedTempChartRows(cpuTempSamples, half, fmt.Sprintf("CPU Temp %3.0f°C", cpuT), cpuT, tempRows)
-			gpuTempChart := render.FramedTempChartRows(gpuTempSamples, half, fmt.Sprintf("GPU Temp %3.0f°C", gpuT), gpuT, tempRows)
+			cpuTempChart := render.OverlayBottom(render.FramedTempChartRows(viewCPUt, half, fmt.Sprintf("CPU Temp %3.0f°C", cpuT), cpuT, tempRows),
+				maxOverlay(maxOf(viewCPUt), hourMax.CPUT, hourMax.Have, tempFmt))
+			gpuTempChart := render.OverlayBottom(render.FramedTempChartRows(viewGPUt, half, fmt.Sprintf("GPU Temp %3.0f°C", gpuT), gpuT, tempRows),
+				maxOverlay(maxOf(viewGPUt), hourMax.GPUT, hourMax.Have, tempFmt))
 			addBlock(sideBySide(cpuTempChart, gpuTempChart, W-2*half))
 		}
 		// compact memory charts: Memory | VRAM
@@ -724,9 +1142,12 @@ func main() {
 			if i < len(rdPer) {
 				rdv, wrv = rdPer[i], wrPer[i]
 			}
+			hv, hw := hourMax.RD[diskNames[i]], hourMax.WR[diskNames[i]]
 			addBlock(sideBySide(
-				render.FramedNetChartRows(rdSamples[i], half, diskScales[i], fmt.Sprintf("%s RD %5.1fM", diskTitle(i), rdv), netR),
-				render.FramedNetChartRows(wrSamples[i], half, diskScales[i], fmt.Sprintf("%s WR %5.1fM", diskTitle(i), wrv), netR),
+				render.OverlayBottom(render.FramedNetChartRows(viewRD[i], half, diskScales[i], fmt.Sprintf("%s RD %5.1fM", diskTitle(i), rdv), netR),
+					maxOverlay(maxOf(viewRD[i]), hv, hourMax.Have && hv > 0, fmtRate)),
+				render.OverlayBottom(render.FramedNetChartRows(viewWR[i], half, diskScales[i], fmt.Sprintf("%s WR %5.1fM", diskTitle(i), wrv), netR),
+					maxOverlay(maxOf(viewWR[i]), hw, hourMax.Have && hw > 0, fmtRate)),
 				W-2*half))
 		}
 		// network charts: one RX | TX pair per physical interface
@@ -739,14 +1160,22 @@ func main() {
 			if name != "" {
 				prefix = name
 			}
+			hv, hw := hourMax.RX[name], hourMax.TX[name]
 			addBlock(sideBySide(
-				render.FramedNetChartRows(rxSamples[i], half, netScales[i], fmt.Sprintf("%s RX %5.1fM", prefix, rxv), netR),
-				render.FramedNetChartRows(txSamples[i], half, netScales[i], fmt.Sprintf("%s TX %5.1fM", prefix, txv), netR),
+				render.OverlayBottom(render.FramedNetChartRows(viewRX[i], half, netScales[i], fmt.Sprintf("%s RX %5.1fM", prefix, rxv), netR),
+					maxOverlay(maxOf(viewRX[i]), hv, hourMax.Have && hv > 0, fmtRate)),
+				render.OverlayBottom(render.FramedNetChartRows(viewTX[i], half, netScales[i], fmt.Sprintf("%s TX %5.1fM", prefix, txv), netR),
+					maxOverlay(maxOf(viewTX[i]), hw, hourMax.Have && hw > 0, fmtRate)),
 				W-2*half))
 		}
 		// bottom line: other sensors as sparklines (green)
 		if hasSpark {
-			frame = append(frame, render.GreenColor+sensorLine("NVMe", nvmeT, nvmeSamples, "System", sysT, sysSamples, W))
+			frame = append(frame, render.GreenColor+sensorLine("NVMe", nvmeT, viewNVME, "System", sysT, viewSYS, W))
+		}
+		// fan speeds: live values from the latest snapshot (not history),
+		// with sparklines like the NVMe/System line above
+		if hasFan {
+			frame = append(frame, render.GreenColor+fanSparkLine(cur.CPFan, cpuFanSamples, cur.GPFan, gpuFanSamples, cpuFan != nil, gpuFanAvail, gpuFanUnit, W))
 		}
 
 		// scrolling: when the frame is taller than the terminal, up/down
@@ -763,22 +1192,28 @@ func main() {
 			scroll = 0
 		}
 		// lines to draw: when scrolling is possible, the control header stays
-		// pinned at the top (with a "pos/total" indicator) and the frame
-		// body scrolls under it; otherwise the whole frame is drawn as-is
+		// pinned at the top (with a "pos/total" indicator) and the bottom
+		// line (sparkline / fan speeds) stays pinned at the bottom; the
+		// frame body scrolls between them. Otherwise the whole frame is
+		// drawn as-is.
 		draw := frame
 		if maxOff > 0 {
 			pos := fmt.Sprintf(" %d/%d", scroll+1, maxOff+1)
-			shift := W - utf8.RuneCountInString(ctrl+pos)
+			shift := W - utf8.RuneCountInString(histHdr+ctrl+pos)
 			if shift < 0 {
 				shift = 0
 			}
-			last := scroll + H - 1 // header line takes one row
-			if last > len(frame)-1 {
-				last = len(frame) - 1
+			last := scroll + H - 2 // header + pinned bottom line take two rows
+			if last > len(frame)-2 {
+				last = len(frame) - 2
 			}
-			draw = make([]string, 0, last)
-			draw = append(draw, render.FrameColor+strings.Repeat(" ", shift)+ctrl+pos)
+			if last < 1 {
+				last = 1
+			}
+			draw = make([]string, 0, H)
+			draw = append(draw, render.FrameColor+histHdr+strings.Repeat(" ", shift)+ctrl+pos)
 			draw = append(draw, frame[1:last+1]...)
+			draw = append(draw, frame[len(frame)-1])
 		}
 
 		var b strings.Builder

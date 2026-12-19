@@ -19,11 +19,15 @@ import (
 //   - NVIDIA: nvidia-smi queries, cached and polled at nvidiaPollInterval
 //     because the utility takes ~100 ms per call.
 type Reader struct {
-	kind       backendKind
-	dir        string // amdgpu: card device dir
-	enginesDir string // DRM: card engine dir
-	name       string // cached human-readable model name
-	nv         nvidiaSample
+	kind        backendKind
+	dir         string // amdgpu: card device dir
+	enginesDir  string // DRM: card engine dir
+	name        string // cached human-readable model name
+	nv          nvidiaSample
+	vramTotal   uint64 // cached mem_info_vram_total (never changes)
+	vramTotalOK bool
+	fanPath     string // cached hwmon fan1_input under the card device
+	fanSearched bool
 }
 
 type backendKind int
@@ -263,6 +267,45 @@ func (r *Reader) Engines() Engines {
 	return e
 }
 
+// FanSpeed returns the GPU fan speed in RPM and whether a fan sensor
+// exists. amdgpu/DRM: hwmon fan1_input under the card device; NVIDIA:
+// nvidia-smi fan.speed (cached). Returns (0, false) when no fan sensor
+// is available (e.g. fanless Intel GPUs).
+func (r *Reader) FanSpeed() (float64, bool) {
+	if r == nil {
+		return 0, false
+	}
+	if r.kind == backendNV {
+		r.nvidiaQuery()
+		r.nv.mu.Lock()
+		defer r.nv.mu.Unlock()
+		return r.nv.fan, r.nv.fanOK
+	}
+	if !r.fanSearched {
+		r.fanSearched = true
+		if m, _ := filepath.Glob(filepath.Join(r.dir, "hwmon", "*", "fan1_input")); len(m) > 0 {
+			r.fanPath = m[0]
+		}
+	}
+	if r.fanPath == "" {
+		return 0, false
+	}
+	v, err := readSysfsUint(r.fanPath)
+	if err != nil {
+		return 0, true // sensor exists but unreadable: report 0 RPM
+	}
+	return float64(v), true
+}
+
+// FanUnit returns the unit FanSpeed values are reported in: " RPM" for
+// sysfs hwmon fans, "%" for NVIDIA (nvidia-smi fan.speed is a percent).
+func (r *Reader) FanUnit() string {
+	if r != nil && r.kind == backendNV {
+		return "%"
+	}
+	return " RPM"
+}
+
 // VramLoad returns the current VRAM usage percentage (0..100).
 // Returns 0 if VRAM info is unavailable.
 func (r *Reader) VramLoad() float64 {
@@ -282,10 +325,14 @@ func (r *Reader) VramLoad() float64 {
 	if err != nil {
 		return 0
 	}
-	total, err := readSysfsUint(filepath.Join(r.dir, "mem_info_vram_total"))
-	if err != nil || total == 0 {
-		return 0
+	if !r.vramTotalOK {
+		total, err := readSysfsUint(filepath.Join(r.dir, "mem_info_vram_total"))
+		if err != nil || total == 0 {
+			return 0
+		}
+		r.vramTotal, r.vramTotalOK = total, true
 	}
+	total := r.vramTotal
 	load := 100 * float64(used) / float64(total)
 	if load < 0 {
 		load = 0
@@ -307,9 +354,13 @@ func (r *Reader) VramTotal() uint64 {
 		defer r.nv.mu.Unlock()
 		return uint64(r.nv.memT) * (1 << 20) // MiB → bytes
 	}
+	if r.vramTotalOK {
+		return r.vramTotal
+	}
 	total, err := readSysfsUint(filepath.Join(r.dir, "mem_info_vram_total"))
 	if err != nil {
 		return 0
 	}
+	r.vramTotal, r.vramTotalOK = total, true
 	return total
 }

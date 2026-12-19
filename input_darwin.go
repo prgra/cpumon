@@ -58,6 +58,10 @@ func startKeys() (<-chan rune, func()) {
 						keys <- 'k' // up
 					case 'B':
 						keys <- 'j' // down
+					case 'C':
+						keys <- '>' // right: history forward
+					case 'D':
+						keys <- '<' // left: history back
 					}
 					continue
 				}
@@ -66,7 +70,13 @@ func startKeys() (<-chan rune, func()) {
 					continue
 				}
 				switch b {
-				case '+', '=', '-', 'k', 'j':
+				case 'h':
+					keys <- '<'
+				case 'l':
+					keys <- '>'
+				case '\r', '\n':
+					keys <- '\r' // Enter: return to realtime
+				case 'z', 'x', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '=', '-', 'k', 'j':
 					keys <- rune(b)
 				}
 			}

@@ -33,8 +33,8 @@ func TopProcs(n int) (procs []Proc, used, total uint64) {
 		return nil, used, total
 	}
 	type cand struct {
-		name string
-		rss  uint64
+		pid string
+		rss uint64
 	}
 	var list []cand
 	for _, e := range entries {
@@ -42,11 +42,9 @@ func TopProcs(n int) (procs []Proc, used, total uint64) {
 		if pid == "" || pid[0] < '0' || pid[0] > '9' {
 			continue // numeric dirs only
 		}
-		name, rss, ok := readProcMem(pid)
-		if !ok || rss == 0 {
-			continue
+		if rss, ok := readStatm(pid); ok && rss > 0 {
+			list = append(list, cand{pid: pid, rss: rss})
 		}
-		list = append(list, cand{name: name, rss: rss})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].rss > list[j].rss })
 	if len(list) > n {
@@ -54,27 +52,36 @@ func TopProcs(n int) (procs []Proc, used, total uint64) {
 	}
 	procs = make([]Proc, 0, len(list))
 	for _, c := range list {
-		procs = append(procs, Proc{Name: c.name, RSS: c.rss})
+		// comm is read only for the top-N: one fewer file per process
+		// in the common case (hundreds of processes, n = 10).
+		procs = append(procs, Proc{Name: readComm(c.pid), RSS: c.rss})
 	}
 	return procs, used, total
 }
 
-// readProcMem reads one process: comm (name) and RSS in bytes from
-// statm (resident pages, field 2).
-func readProcMem(pid string) (name string, rss uint64, ok bool) {
-	base := filepath.Join("/proc", pid)
-	if data, err := os.ReadFile(filepath.Join(base, "comm")); err == nil {
-		name = sanitizeName(string(data))
+// readStatm returns one process's RSS in bytes from /proc/<pid>/statm
+// (resident pages, field 2).
+func readStatm(pid string) (uint64, bool) {
+	data, err := os.ReadFile(filepath.Join("/proc", pid, "statm"))
+	if err != nil {
+		return 0, false
 	}
-	if data, err := os.ReadFile(filepath.Join(base, "statm")); err == nil {
-		f := strings.Fields(string(data))
-		if len(f) >= 2 {
-			if pages, err := strconv.ParseUint(f[1], 10, 64); err == nil {
-				return name, pages * uint64(os.Getpagesize()), true
-			}
+	f := strings.Fields(string(data))
+	if len(f) >= 2 {
+		if pages, err := strconv.ParseUint(f[1], 10, 64); err == nil {
+			return pages * uint64(os.Getpagesize()), true
 		}
 	}
-	return "", 0, false
+	return 0, false
+}
+
+// readComm returns one process's name from /proc/<pid>/comm.
+func readComm(pid string) string {
+	data, err := os.ReadFile(filepath.Join("/proc", pid, "comm"))
+	if err != nil {
+		return ""
+	}
+	return sanitizeName(string(data))
 }
 
 // sanitizeName keeps a process name printable and single-line.

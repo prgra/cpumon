@@ -5,7 +5,9 @@ import (
 
 	"github.com/prgra/cpumon/cpu"
 	"github.com/prgra/cpumon/disk"
+	"github.com/prgra/cpumon/fan"
 	"github.com/prgra/cpumon/gpu"
+	"github.com/prgra/cpumon/history"
 	"github.com/prgra/cpumon/mem"
 	"github.com/prgra/cpumon/net"
 	"github.com/prgra/cpumon/temp"
@@ -15,6 +17,7 @@ import (
 // a fixed rate (collectInterval); the render loop averages the samples
 // received since its previous frame.
 type Sample struct {
+	At    time.Time // when the snapshot was taken
 	CPU   cpu.Breakdown
 	GPU   gpu.Engines
 	Mem   float64
@@ -23,6 +26,8 @@ type Sample struct {
 	GPUT  float64
 	NVMET float64
 	SysT  float64
+	CPFan float64   // CPU fan speed (RPM)
+	GPFan float64   // GPU fan speed (RPM, or % on NVIDIA)
 	RX    []float64 // MB/s per NIC
 	TX    []float64
 	RD    []float64 // MB/s read per disk
@@ -58,6 +63,8 @@ func (a *Sample) add(s Sample) {
 	a.GPUT += s.GPUT
 	a.NVMET += s.NVMET
 	a.SysT += s.SysT
+	a.CPFan += s.CPFan
+	a.GPFan += s.GPFan
 	for i := range a.RX {
 		if i < len(s.RX) {
 			a.RX[i] += s.RX[i]
@@ -92,6 +99,8 @@ func (a *Sample) div(n int) {
 	a.GPUT /= f
 	a.NVMET /= f
 	a.SysT /= f
+	a.CPFan /= f
+	a.GPFan /= f
 	for i := range a.RX {
 		a.RX[i] /= f
 		a.TX[i] /= f
@@ -111,16 +120,24 @@ func (a *Sample) carryProcs(s Sample) {
 	}
 }
 
+// histInterval is the resolution of the persisted history: the samples
+// of each wall-clock 500 ms bucket are averaged and pushed to histCh.
+const histInterval = 500 * time.Millisecond
+
 // startCollector spawns the collection goroutine: it reads every sensor
 // every collectInterval and pushes the snapshots into the returned channel
-// (buffered; a sample is dropped if the consumer falls behind). The
-// returned stop function shuts the goroutine down.
+// (buffered; a sample is dropped if the consumer falls behind). Every
+// histInterval the samples of the elapsed bucket are averaged into a
+// history.Point and pushed to histCh (closed when the goroutine exits).
+// The returned stop function shuts the goroutine down.
 func startCollector(cpuReader *cpu.Reader, memReader *mem.Reader, gpuReader *gpu.Reader,
-	cpuTemp, gpuTemp, nvmeTemp, sysTemp *temp.Sensor, netReader *net.Reader, nNics int,
-	diskReader *disk.Reader, nDisks int) (chan Sample, func()) {
+	cpuTemp, gpuTemp, nvmeTemp, sysTemp *temp.Sensor, cpuFan *fan.Fan, netReader *net.Reader, nNics int,
+	diskReader *disk.Reader, nDisks int) (chan Sample, chan history.Point, func()) {
 	ch := make(chan Sample, 16)
+	histCh := make(chan history.Point, 32)
 	stop := make(chan struct{})
 	go func() {
+		defer close(histCh)
 		t := time.NewTicker(collectInterval)
 		defer t.Stop()
 		procT := time.NewTicker(procInterval)
@@ -128,22 +145,74 @@ func startCollector(cpuReader *cpu.Reader, memReader *mem.Reader, gpuReader *gpu
 		// latest per-process breakdown, rescanned at procInterval
 		var procs []mem.Proc
 		var procTotal uint64
+		// slow sensors (temperatures, VRAM) change slowly: refresh them
+		// every 5th tick (2 Hz) and hold the last value in between, instead
+		// of paying 6 sysfs reads per 100 ms tick.
+		var tickN int
+		var cput, gput, nvmet, syst, vram, cpfan, gpfan float64
+		// 500 ms history bucket being accumulated (see flushHist)
+		var histAcc Sample
+		var histBucket int64 = -1 // bucket start, unix ms
+		var histCount int
+		flushHist := func() {
+			if histCount == 0 {
+				return
+			}
+			histAcc.div(histCount)
+			histAcc.At = time.UnixMilli(histBucket)
+			p := history.Point{
+				At:      histAcc.At,
+				CPUUser: histAcc.CPU.User, CPUSys: histAcc.CPU.System,
+				CPUIOWait: histAcc.CPU.IOWait, CPUIRQ: histAcc.CPU.IRQ,
+				GFX: histAcc.GPU.GFX, VCN: histAcc.GPU.VCN, MEM: histAcc.GPU.MEM,
+				Mem: histAcc.Mem, VRAM: histAcc.VRAM,
+				CPUT: histAcc.CPUT, GPUT: histAcc.GPUT,
+				NVMET: histAcc.NVMET, SysT: histAcc.SysT,
+				RX: append([]float64(nil), histAcc.RX...),
+				TX: append([]float64(nil), histAcc.TX...),
+				RD: append([]float64(nil), histAcc.RD...),
+				WR: append([]float64(nil), histAcc.WR...),
+			}
+			select {
+			case histCh <- p:
+			default: // history writer behind: drop this bucket
+			}
+			histAcc = Sample{}
+			histCount = 0
+		}
 		for {
 			select {
 			case <-stop:
+				flushHist()
 				return
 			case <-procT.C:
 				if p, _, tot := mem.TopProcs(procTop); len(p) > 0 {
 					procs, procTotal = p, tot
 				}
 			case <-t.C:
+				now := time.Now()
+				if tickN%5 == 0 {
+					cput, gput = cpuTemp.Load(), gpuTemp.Load()
+					nvmet, syst = nvmeTemp.Load(), sysTemp.Load()
+					cpfan = cpuFan.Load()
+					if gpuReader != nil {
+						vram = gpuReader.VramLoad()
+						if rpm, ok := gpuReader.FanSpeed(); ok {
+							gpfan = rpm
+						}
+					}
+				}
+				tickN++
 				s := Sample{
+					At:    now,
 					CPU:   cpuReader.Breakdown(),
 					Mem:   memReader.Load(),
-					CPUT:  cpuTemp.Load(),
-					GPUT:  gpuTemp.Load(),
-					NVMET: nvmeTemp.Load(),
-					SysT:  sysTemp.Load(),
+					CPUT:  cput,
+					GPUT:  gput,
+					NVMET: nvmet,
+					SysT:  syst,
+					CPFan: cpfan,
+					GPFan: gpfan,
 					RX:    make([]float64, nNics),
 					TX:    make([]float64, nNics),
 					RD:    make([]float64, nDisks),
@@ -151,7 +220,7 @@ func startCollector(cpuReader *cpu.Reader, memReader *mem.Reader, gpuReader *gpu
 				}
 				if gpuReader != nil {
 					s.GPU = gpuReader.Engines()
-					s.VRAM = gpuReader.VramLoad()
+					s.VRAM = vram
 				}
 				rx, tx := netReader.LoadPer()
 				copy(s.RX, rx)
@@ -161,6 +230,19 @@ func startCollector(cpuReader *cpu.Reader, memReader *mem.Reader, gpuReader *gpu
 				copy(s.WR, wr)
 				s.Procs = procs
 				s.ProcTotal = procTotal
+				// history: fold the sample into its wall-clock 500 ms
+				// bucket; flush the previous bucket when it rolls over
+				bucket := now.UnixMilli() / int64(histInterval/time.Millisecond) * int64(histInterval/time.Millisecond)
+				if bucket != histBucket {
+					flushHist()
+					histBucket = bucket
+					histAcc = Sample{
+						RX: make([]float64, nNics), TX: make([]float64, nNics),
+						RD: make([]float64, nDisks), WR: make([]float64, nDisks),
+					}
+				}
+				histAcc.add(s)
+				histCount++
 				select {
 				case ch <- s:
 				default: // consumer behind: drop this sample
@@ -168,7 +250,7 @@ func startCollector(cpuReader *cpu.Reader, memReader *mem.Reader, gpuReader *gpu
 			}
 		}
 	}()
-	return ch, func() { close(stop) }
+	return ch, histCh, func() { close(stop) }
 }
 
 // drainSamples pulls every pending sample from ch and returns their
